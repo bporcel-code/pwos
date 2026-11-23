@@ -16,30 +16,20 @@
         <p class="subtitulo" id="cotizaciones-estado"></p>
       </div>
       <div class="metricas" id="metricas-header">
-        <div class="metrica-grupo metrica-principal">
+        <div class="metrica-grupo metrica-principal" id="tarjeta-patrimonio">
           <p class="metrica-label">Patrimonio total</p>
           <p class="metrica-valor" id="patrimonio-total">—</p>
           <p class="metrica-detalle" id="patrimonio-total-detalle"></p>
-        </div>
-        <div class="metrica-grupo">
-          <p class="metrica-label">Ganancia / pérdida</p>
-          <p class="metrica-valor" id="ganancia-total">—</p>
-          <p class="metrica-detalle" id="ganancia-total-detalle"></p>
-        </div>
-        <div class="metrica-grupo">
-          <p class="metrica-label">Riesgo de cartera</p>
-          <p class="metrica-valor" id="riesgo-total">—</p>
-          <p class="metrica-detalle" id="riesgo-total-detalle"></p>
-        </div>
-        <div class="metrica-grupo">
-          <p class="metrica-label">Sensibilidad a tasas</p>
-          <p class="metrica-valor" id="bpv-total">—</p>
-          <p class="metrica-detalle" id="bpv-total-detalle"></p>
-        </div>
-        <div class="metrica-grupo">
-          <p class="metrica-label">Renta fija</p>
-          <p class="metrica-valor" id="renta-fija-total">—</p>
-          <p class="metrica-detalle" id="renta-fija-total-detalle"></p>
+          <div class="patrimonio-variaciones">
+            <p class="variaciones-titulo">Variación del patrimonio <span>(incluye aportes y retiros)</span></p>
+            <div class="variaciones-fila">
+              <div class="variacion" id="var-diaria"><span class="var-label">Diaria</span><span class="var-usd">—</span><span class="var-pct"></span><span class="var-base"></span></div>
+              <div class="variacion" id="var-mensual"><span class="var-label">Mensual</span><span class="var-usd">—</span><span class="var-pct"></span><span class="var-base"></span></div>
+              <div class="variacion" id="var-anual"><span class="var-label">Anual</span><span class="var-usd">—</span><span class="var-pct"></span><span class="var-base"></span></div>
+            </div>
+            <p class="variaciones-nota" id="variaciones-nota"></p>
+          </div>
+          <p class="patrimonio-gp"><span class="gp-label">Ganancia / pérdida</span> <strong class="gp-valor" id="ganancia-total">—</strong> <span class="gp-detalle" id="ganancia-total-detalle"></span></p>
         </div>
       </div>
     </header>
@@ -170,6 +160,132 @@
       <p class="eventos-nota" id="rendimiento-nota"></p>
     </section>
 
+    <section class="panel panel-tesis-standalone" id="panel-linea-tiempo">
+      <div class="panel-header">
+        <div>
+          <h2>Línea de tiempo de la cartera</h2>
+          <p class="rendimiento-subtitulo lt-ultimo" id="lt-ultimo">Cargando...</p>
+        </div>
+        <div class="lt-acciones">
+          <button type="button" class="simulador-btn-sec" id="lt-nuevo-btn">+ Cargar evento</button>
+        </div>
+      </div>
+
+      <form class="tesis-form" id="lt-form" hidden>
+        <div class="tesis-form-fila">
+          <label>Fecha
+            <input type="date" id="lt-form-fecha" required />
+          </label>
+          <label>Tipo
+            <select id="lt-form-tipo" required>
+              <option value="conclusion">💡 Conclusión</option>
+              <option value="decision">✅ Decisión</option>
+              <option value="hipotesis">🔬 Hipótesis</option>
+              <option value="comite">👥 Comité</option>
+              <option value="regla">📐 Regla (Marco)</option>
+            </select>
+          </label>
+          <label>Estado
+            <select id="lt-form-estado" required>
+              <option value="vigente">Vigente</option>
+              <option value="en_observacion">En observación</option>
+              <option value="rota">Rota</option>
+              <option value="cerrada">Cerrada</option>
+              <option value="reemplazada">Reemplazada</option>
+            </select>
+          </label>
+          <label>ID del vault
+            <input type="text" id="lt-form-id-ref" maxlength="60" placeholder="D-008, H-C3, Comité 002, Marco v1.7" />
+          </label>
+        </div>
+        <label class="tesis-form-fila-full">Título
+          <input type="text" id="lt-form-titulo" maxlength="200" required placeholder="Una línea" />
+        </label>
+        <label class="tesis-form-fila-full">Resumen
+          <textarea id="lt-form-resumen" rows="3" maxlength="1000" required placeholder="2–3 líneas: qué se concluyó o decidió y por qué"></textarea>
+        </label>
+        <div class="tesis-form-fila">
+          <label class="lt-form-ancho">Nota del vault
+            <input type="text" id="lt-form-nota" maxlength="500" placeholder="Ruta dentro del vault, ej. 01 - Seguimiento/Comités/Comité 002 — 2026-11-23" />
+          </label>
+          <label>Corrige a
+            <select id="lt-form-corrige">
+              <option value="">— (evento nuevo)</option>
+            </select>
+          </label>
+        </div>
+        <div class="tesis-form-acciones">
+          <button type="submit" id="lt-form-guardar-btn">Guardar</button>
+          <button type="button" id="lt-form-cancelar-btn" class="simulador-btn-sec">Cancelar</button>
+        </div>
+        <p class="simulador-nota" id="lt-form-error" hidden></p>
+        <p class="eventos-nota">Las filas no se editan ni se borran. Para corregir un evento o cambiarle el estado, elegilo en «Corrige a»: queda la fila nueva y la vieja pasa al historial.</p>
+      </form>
+
+      <div class="lt-lista" id="lt-lista"></div>
+
+      <details class="rend-detalle" id="lt-todos">
+        <summary>Ver todos</summary>
+        <div class="lt-filtros">
+          <div class="mercado-bonos-chips" id="lt-chips"></div>
+          <label class="lt-check"><input type="checkbox" id="lt-historial" /> incluir correcciones (versiones anteriores)</label>
+        </div>
+        <div class="lt-lista" id="lt-lista-todos"></div>
+      </details>
+      <p class="eventos-nota">Resumen de las conclusiones y decisiones de la cartera de largo plazo, la más reciente primero. El detalle está en la nota del vault.</p>
+    </section>
+
+    <section class="panel panel-diagnostico-standalone" id="panel-diagnostico">
+      <div class="panel-header">
+        <div>
+          <h2>Herramientas de diagnóstico</h2>
+          <p class="rendimiento-subtitulo">Riesgo de la cartera, sensibilidad a tasas, renta fija y comisiones por broker.</p>
+        </div>
+      </div>
+      <div class="diagnostico-grid">
+        <div class="metrica-grupo">
+          <p class="metrica-label">Riesgo de cartera</p>
+          <p class="metrica-valor" id="riesgo-total">—</p>
+          <p class="metrica-detalle" id="riesgo-total-detalle"></p>
+        </div>
+        <div class="metrica-grupo">
+          <p class="metrica-label">Sensibilidad a tasas</p>
+          <p class="metrica-valor" id="bpv-total">—</p>
+          <p class="metrica-detalle" id="bpv-total-detalle"></p>
+        </div>
+        <div class="metrica-grupo">
+          <p class="metrica-label">Renta fija</p>
+          <p class="metrica-valor" id="renta-fija-total">—</p>
+          <p class="metrica-detalle" id="renta-fija-total-detalle"></p>
+        </div>
+        <div class="metrica-grupo">
+          <p class="metrica-label">Comisiones</p>
+          <p class="metrica-valor" id="comisiones-total">—</p>
+          <p class="metrica-detalle" id="comisiones-total-detalle"></p>
+        </div>
+        <!-- Aca van a entrar las tarjetas del monitoreo de la asignacion (desvio contra pesos objetivo,
+             contribucion al riesgo, diversificacion efectiva): ver ESTADO. -->
+      </div>
+      <div class="comisiones-detalle" id="comisiones-detalle">
+        <div class="comisiones-cabecera">
+          <p class="metrica-label">Comisiones por broker</p>
+          <div class="dim-selector" id="comisiones-vista">
+            <button type="button" data-vista="recomendacion" class="activo">Dónde operar</button>
+            <button type="button" data-vista="matriz">Costo por broker</button>
+            <button type="button" data-vista="auditoria">Auditoría</button>
+            <button type="button" data-vista="pagado">Lo pagado</button>
+          </div>
+          <div class="dim-selector hidden" id="comisiones-tamanio">
+            <button type="button" data-tamanio="200">USD 200</button>
+            <button type="button" data-tamanio="1000" class="activo">USD 1.000</button>
+            <button type="button" data-tamanio="5000">USD 5.000</button>
+          </div>
+        </div>
+        <div class="comisiones-contenido" id="comisiones-contenido"></div>
+        <p class="eventos-nota" id="comisiones-nota"></p>
+      </div>
+    </section>
+
     <section class="panel panel-efectivo-standalone" id="panel-efectivo">
       <div class="panel-header">
         <div>
@@ -244,7 +360,8 @@
       <div class="panel-header">
         <div>
           <h2>Máquina económica</h2>
-          <p class="rendimiento-subtitulo">Cuatro semáforos armados con tus umbrales y objetivos: cada uno toma el peor color de sus indicadores (rojo = umbral cruzado, amarillo = entre objetivo y umbral, verde = del lado bueno; sin umbral cargado = gris, no cuenta). Ordena lo que ya definiste, no recomienda nada.</p>
+          <p class="rendimiento-subtitulo">Cuatro semáforos armados con tus umbrales: cada uno toma el peor color de sus indicadores (los grises no cuentan). Ordena lo que ya definiste, no recomienda nada.</p>
+          <p class="macro-leyenda"><span class="macro-estado-verde">● Verde: sin alerta</span> · <span class="macro-estado-amarillo">● Amarillo: cruzó el umbral</span> · <span class="macro-estado-rojo">● Rojo: cruzó el rojo</span> · <span class="macro-estado-gris">● Gris: contexto o dato vencido</span> · <span class="macro-estado-verde">✓: objetivo cumplido</span> — el color es el peor entre nivel y velocidad (Δ3m); el objetivo no lo cambia.</p>
         </div>
       </div>
       <div class="maquina-grid" id="maquina-grid"><p class="eventos-vacio">Cargando...</p></div>
@@ -255,7 +372,8 @@
       <div class="panel-header">
         <div>
           <h2>Contexto macro</h2>
-          <p class="rendimiento-subtitulo">Cada indicador con su última observación y fecha, variación a 3 y 12 meses y percentil contra sus últimos 10 años (0 = mínimo, 100 = máximo). Con ✎ se le escribe un umbral de nivel (avisa con ⚠️ si se cruza), un umbral de velocidad sobre el Δ3m (avisa con ⚡), un objetivo o una nota.</p>
+          <p class="rendimiento-subtitulo">Cada indicador con su última observación y fecha, variación a 3 y 12 meses y percentil contra sus últimos 10 años (0 = mínimo, 100 = máximo). Con ✎ se le escribe un umbral de nivel (avisa con ⚠️ si se cruza), un umbral de velocidad sobre el Δ3m (avisa con ⚡), un objetivo o una nota. Un dato más viejo de lo esperado para su frecuencia se marca como «dato vencido» y sus umbrales no se evalúan. Debajo del valor: cuándo entró el dato, cuándo se espera el próximo (~ = estimada) y, si la carga falló o no trajo nada, por qué.</p>
+          <p class="macro-leyenda"><span class="macro-estado-verde">● Verde: sin alerta</span> · <span class="macro-estado-amarillo">● Amarillo: cruzó el umbral</span> · <span class="macro-estado-rojo">● Rojo: cruzó el rojo</span> · <span class="macro-estado-gris">● Gris: contexto o dato vencido</span> · <span class="macro-estado-verde">✓: objetivo cumplido</span></p>
         </div>
       </div>
       <div class="macro-grid" id="macro-grid"></div>
@@ -1147,6 +1265,41 @@
       </div>
       <p class="eventos-nota">"Valor parte propia" es la valuación bruta × % propio, SIN restar el saldo del pasivo — el patrimonio total sí lo resta (ver header). Un fondo inmobiliario (fondo_re) no entra a esta cuenta de patrimonio por esta vía: ya está contado vía su propia cuenta de efectivo. "TIR"/"VPN" (solo propiedades activo físico): flujo de inversión inicial (si está cargada) + alquileres − pagos de deuda + valor de rescate neto de hoy — ver <code>/api/flujo-inmueble/{alias}</code> para el detalle día por día. "—" cuando no hay suficientes flujos con signo distinto para calcular una tasa.</p>
       <p class="eventos-nota" id="propiedades-tasa-fuente-nota"></p>
+    </section>
+
+    <section class="panel panel-efectivo-standalone" id="panel-rentabilidad-inmuebles">
+      <div class="panel-header">
+        <div>
+          <h2>Rentabilidad de alquiler (USD)</h2>
+          <p class="rendimiento-subtitulo">Sobre la tasación vigente × % propio (current yield) y sobre el costo (yield on cost). Alquiler en USD con el MEP del día de cobro.</p>
+        </div>
+      </div>
+      <div class="eventos-wrap">
+        <table class="eventos-tabla" id="rentabilidad-inmuebles-tabla">
+          <thead>
+            <tr>
+              <th rowspan="2">Propiedad</th>
+              <th colspan="3" style="text-align:center">Contrato vigente (MEP de hoy)</th>
+              <th colspan="2" style="text-align:center">Últimos 12 meses, bruta</th>
+              <th colspan="2" style="text-align:center">Neta parcial (sin impuestos)</th>
+              <th rowspan="2">Meses cobrados</th>
+            </tr>
+            <tr>
+              <th style="text-align:right">USD/mes</th>
+              <th style="text-align:right">s/ tasación</th>
+              <th style="text-align:right">s/ costo</th>
+              <th style="text-align:right">s/ tasación</th>
+              <th style="text-align:right">s/ costo</th>
+              <th style="text-align:right">s/ tasación</th>
+              <th style="text-align:right">s/ costo</th>
+            </tr>
+          </thead>
+          <tbody id="rentabilidad-inmuebles-body"></tbody>
+        </table>
+      </div>
+      <p class="eventos-nota" id="rentabilidad-inmuebles-zonaprop"></p>
+      <div id="rentabilidad-inmuebles-detalle"></div>
+      <p class="eventos-nota">Tasación fija para toda la serie (la última cargada). Costo: inversión inicial o, si no está, la deuda que financió la compra. La neta parcial resta solo los gastos cargados: faltan los impuestos. Con menos de 12 meses cobrados se anualiza lo que hay. Un cobro por debajo del anterior completo (o el último por debajo del contrato) se marca como parcial y no cuenta como ajuste.</p>
     </section>
 
     <section class="panel panel-tesis-standalone" id="panel-re-formularios">

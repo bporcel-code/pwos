@@ -16,12 +16,12 @@ Confirmado con dry_run_bonos_rava.py: 22/22 cobertura contra la cartera
 real al momento de escribir esto, pero un bono nuevo en el futuro podria
 no tener cobertura (ej. una ON muy chica sin listar en Rava).
 """
-import shutil
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 import configuracion
+from backup_sqlite import backup_consistente
 from rava_client import obtener_flujo_bono, obtener_referencia_bonos
 
 DB_PATH = configuracion.ruta_db()
@@ -80,14 +80,11 @@ def hacer_backup():
     # vez de hardcodear "/app/backups", para que este script siga
     # funcionando igual si algun dia corre fuera de Docker.
     backup_dir = DB_PATH.parent / "backups"
-    backup_dir.mkdir(parents=True, exist_ok=True)
     backup_path = backup_dir / f"pwos_backup_pre-bonos-rava_{datetime.now():%Y-%m-%d_%H%M%S}.db"
-    shutil.copy2(DB_PATH, backup_path)
-    con = sqlite3.connect(backup_path)
-    ok = con.execute("PRAGMA integrity_check;").fetchone()[0]
-    con.close()
-    if ok != "ok":
-        raise RuntimeError(f"Backup corrupto (integrity_check={ok}), abortando")
+    # 2026-11-07: backup con la API de SQLite (backup_sqlite.backup_consistente),
+    # no shutil.copy2: copiar el archivo mientras otro job de n8n escribe deja
+    # una copia rota (paso el 02-11). backup_consistente ya verifica la copia.
+    backup_consistente(DB_PATH, backup_path)
     print(f"Backup OK: {backup_path.name} (integrity_check=ok)")
 
 

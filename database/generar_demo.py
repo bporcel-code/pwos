@@ -212,6 +212,9 @@ def fase_inversor(ctx) -> None:
     LOG(f"  movimientos: {n}; operaciones: {con.execute('SELECT COUNT(*) FROM operaciones_activos;').fetchone()[0]}")
     for antes, despues, accion, ticker in ctx.hechos["fechas_movidas"]:
         LOG(f"  fecha movida: {accion} {ticker or ''} {antes} -> {despues} (sin precio o feriado el dia pedido)")
+    import demo_comisiones   # panel «Comisiones por broker»: tarifas y costos ficticios (2026-11-23)
+    demo_comisiones.cargar(con, LOG)
+    con.commit()
     ctx.con_mercado = con   # la sigue usando ctx.mercado; se cierra en _cerrar_base
 
 

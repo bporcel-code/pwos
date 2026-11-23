@@ -34,6 +34,7 @@ PWOS records **every transaction** from every institution and computes everythin
 | **What is the macro doing?** | Over 60 Argentine and global indicators with history, thresholds and alerts |
 | **Does my thesis still hold?** | An investment-thesis log with measurable conditions that check themselves |
 | **How does a property perform?** | Valuation, rents, expenses, debt, IRR and NPV for each property |
+| **How much does each broker charge?** | Published fee schedule vs. what was actually charged on each trade, cost by broker and asset type, and where it pays to trade |
 
 The analysis **diagnoses, it doesn't recommend**: the system shows and interprets the data; the decision is always human.
 

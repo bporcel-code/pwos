@@ -69,6 +69,24 @@ def saldo_total_pasivos_usd(con) -> float:
     return round(sum(_saldo(con, pasivo_id, monto) for pasivo_id, monto in filas), 2)
 
 
+def saldo_total_pasivos_usd_a_fecha(con, fecha: str) -> float:
+    """Saldo de TODOS los pasivos al cierre de `fecha`: los dados de alta hasta
+    ese dia menos sus pagos hasta ese dia (v2.63, serie diaria del patrimonio).
+    Con fecha de hoy o posterior da lo mismo que saldo_total_pasivos_usd."""
+    alta = con.execute(
+        "SELECT COALESCE(SUM(monto_original_usd), 0) FROM pasivos WHERE fecha_alta <= ?;", (fecha,)
+    ).fetchone()[0]
+    pagado = con.execute(
+        """
+        SELECT COALESCE(SUM(pp.monto_usd), 0)
+        FROM pagos_pasivo pp JOIN pasivos pa ON pa.id = pp.pasivo_id
+        WHERE pa.fecha_alta <= ? AND pp.fecha <= ?;
+        """,
+        (fecha, fecha),
+    ).fetchone()[0]
+    return round(alta - pagado, 2)
+
+
 def crear_pago_pasivo(con, *, pasivo_id: int, fecha: str, monto_usd: float) -> int:
     if monto_usd <= 0:
         raise ValueError(f"monto_usd invalido: {monto_usd!r} (debe ser > 0)")

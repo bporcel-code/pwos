@@ -32,6 +32,7 @@ PWOS lleva el registro de **cada movimiento** de cada institución y, a partir d
 | **¿Qué pasa en la macro?** | Más de 60 indicadores argentinos y globales con historial, umbrales y alertas |
 | **¿Se cumple mi tesis?** | Bitácora de tesis de inversión con condiciones medibles que se chequean solas |
 | **¿Cómo rinde un inmueble?** | Valuación, alquileres, gastos, deuda, TIR y VPN de cada propiedad |
+| **¿Cuánto me cobra cada broker?** | Tarifario publicado contra lo cobrado en cada operación, costo por broker y tipo de activo, y dónde conviene operar |
 
 El análisis **diagnostica, no recomienda**: el sistema muestra e interpreta los datos, la decisión es siempre humana.
 

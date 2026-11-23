@@ -40,7 +40,6 @@ Uso (parado en database/):
 
 import argparse
 import json
-import shutil
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -48,6 +47,7 @@ from pathlib import Path
 import openpyxl
 
 import configuracion
+from backup_sqlite import backup_consistente
 
 DB_PATH = configuracion.ruta_db()
 DESCARGAS = Path(__file__).parent / "descargas"
@@ -175,14 +175,13 @@ def planificar(con, calculados: list[dict]) -> dict:
 
 def _backup(db_path: Path) -> Path:
     destino = db_path.parent / "backups" / f"pwos_backup_pre-cierres-mensuales_{datetime.now():%Y-%m-%d_%H%M%S}.db"
-    destino.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(db_path, destino)
-    c = sqlite3.connect(destino)
-    ok = c.execute("PRAGMA integrity_check;").fetchone()[0]
-    c.close()
-    if ok != "ok":
-        raise CierresError(f"backup corrupto ({ok}), no se escribe nada")
-    return destino
+    # 2026-11-07: backup con la API de SQLite (backup_sqlite.backup_consistente),
+    # no shutil.copy2: copiar el archivo mientras otro job de n8n escribe deja
+    # una copia rota (paso el 02-11). backup_consistente ya verifica la copia.
+    try:
+        return backup_consistente(db_path, destino)
+    except (RuntimeError, sqlite3.DatabaseError) as e:
+        raise CierresError(f"backup fallido ({e}), no se escribe nada") from e
 
 
 def aplicar(db_path: Path, plan: dict) -> dict:

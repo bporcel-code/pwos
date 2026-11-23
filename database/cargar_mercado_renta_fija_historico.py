@@ -49,13 +49,13 @@ Uso:
     python cargar_mercado_renta_fija_historico.py
 """
 
-import shutil
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import clasificar_bonos
+from backup_sqlite import backup_consistente
 from tir_bonos import rotacion_bonos
 from dashboard import obtener_precio_fx
 from valorizacion import solo_cierre
@@ -70,14 +70,11 @@ DB_PATH = configuracion.ruta_db()
 
 def hacer_backup(db_path: Path) -> None:
     backup_dir = db_path.parent / "backups"
-    backup_dir.mkdir(parents=True, exist_ok=True)
     backup_path = backup_dir / f"pwos_backup_pre-historico-bonos_{datetime.now():%Y-%m-%d_%H%M%S}.db"
-    shutil.copy2(db_path, backup_path)
-    con = sqlite3.connect(backup_path)
-    ok = con.execute("PRAGMA integrity_check;").fetchone()[0]
-    con.close()
-    if ok != "ok":
-        raise RuntimeError(f"Backup corrupto (integrity_check={ok}), abortando")
+    # 2026-11-07: backup con la API de SQLite (backup_sqlite.backup_consistente),
+    # no shutil.copy2: copiar el archivo mientras otro job de n8n escribe deja
+    # una copia rota (paso el 02-11). backup_consistente ya verifica la copia.
+    backup_consistente(db_path, backup_path)
     print(f"Backup OK: {backup_path.name} (integrity_check=ok)")
 
 

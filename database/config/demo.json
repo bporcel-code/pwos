@@ -17,6 +17,13 @@
     }
   },
   "contenedores_excluidos_otros_pasivos": [],
+  "comisiones": {
+    "_descripcion": "Demo: tarifas ficticias de los brokers del inversor ficticio (demo_comisiones.py). Broker A con asesor (cobra lo acordado, por encima de la general); Broker B sin asesor.",
+    "categoria_por_ticker": {},
+    "con_asesor": ["Broker A"],
+    "alerta_cobrado_de_mas_usd": 10,
+    "ahorro_minimo_para_cambiar_usd": 20
+  },
   "renta": {
     "patrones_amortizacion_texto": [
       "Amortizaci%n {ticker}%"

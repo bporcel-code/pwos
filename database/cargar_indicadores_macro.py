@@ -52,7 +52,9 @@ from typing import Callable
 
 import requests
 
+import cargas_macro as cm
 import indicadores_macro as im
+from backup_sqlite import backup_consistente
 import configuracion
 
 DB_PATH = configuracion.ruta_db()
@@ -64,7 +66,13 @@ BCRA_ID_COMPRAS = 78    # "Variacion de reservas internacionales por compra de d
 BCRA_ID_CER = 30        # "Coeficiente de estabilizacion de referencia" (base 2.2.02=1), diaria
 BCRA_ID_PF_30D = 12     # "Tasa de interes de depositos a 30 dias de plazo en entidades financieras" (% TNA), diaria
 BCRA_ID_PF_USD = 1193   # "Tasa de interes de depositos a plazo fijo en dolares" (% TNA), diaria
-ITCRM_URL = "https://www.bcra.gob.ar/Pdfs/PublicacionesEstadisticas/ITCRMSerie.xlsx"
+# Reservas netas de encajes (v2.56, bloque 7): lo que se resta de las brutas. La variable 76 (pases
+# pasivos en USD) no se usa: esta en 0 desde 2016 y no registra el REPO de jun-2025.
+BCRA_ID_ENCAJES_USD = 1243   # "Cuentas corrientes en moneda extranjera en el BCRA" (MUSD), diaria
+# 2026-11-06: el BCRA renombro el archivo; el viejo (Pdfs/.../ITCRMSerie.xlsx) sigue respondiendo
+# HTTP 200 pero quedo congelado en el 16-10 (por eso no daba error). La URL vigente sale del link de
+# bcra.gob.ar/PublicacionesEstadisticas/Indices_tipo_cambio_multilateral.asp.
+ITCRM_URL = "https://www.bcra.gob.ar/archivos/Pdfs/PublicacionesEstadisticas/itcrm-serie.xlsx"
 ITCRM_HOJA = "ITCRM y bilaterales"
 MEP_HIST_URL = "https://api.argentinadatos.com/v1/cotizaciones/dolares/bolsa"
 # Tanda 2. El Excel de Shiller se publica en un servicio de archivos con un
@@ -466,6 +474,31 @@ def _vencimientos_de_reporte(contenido: bytes, fecha_corte: date) -> float:
     return parsear_vencimientos_me(hojas, fecha_corte)
 
 
+RAVA_INDICE_URL = "https://mercado.rava.com/api/prices/historico/ind/{indice}"
+# Primer cierre real del MSCI Merval. Lo anterior que muestra Rava es el calculo hacia atras de MSCI
+# (base 100.000 al 16-10-2026), no cierres del indice: no se carga.
+INICIO_MSCI_MERVAL = "2026-10-19"
+
+
+def filas_msci_merval(datos: list[dict], desde: str | None) -> list[tuple[str, float]]:
+    """[{fecha, precio}] de Rava -> (fecha, cierre) desde el lanzamiento (y desde `desde`)."""
+    piso = max(INICIO_MSCI_MERVAL, desde or INICIO_MSCI_MERVAL)
+    return sorted((d["fecha"][:10], float(d["precio"])) for d in datos
+                  if d.get("precio") is not None and d["fecha"][:10] >= piso)
+
+
+def msci_merval_rava(desde: str | None) -> list[tuple[str, float]]:
+    dias = (date.today() - date.fromisoformat(max(INICIO_MSCI_MERVAL, desde or INICIO_MSCI_MERVAL))).days + 10
+    r = requests.get(RAVA_INDICE_URL.format(indice="MERVAL"), params={"dias": dias}, headers=_UA, timeout=30)
+    r.raise_for_status()
+    return filas_msci_merval(r.json().get("datos", []), desde)
+
+
+def _deuda_externa() -> list[tuple[str, float]]:
+    import backfill_deuda_externa as bde
+    return bde.obtener_deuda_externa_historico()
+
+
 def vencimientos_12m(desde: str | None) -> list[tuple[str, float]]:
     """Refresco: el reporte trimestral mas reciente. Backfill: cada cierre
     de trimestre desde 2018 (los reportes que no esten o no se puedan leer
@@ -625,6 +658,9 @@ GRUPOS = [
     Grupo("FRED CIVPART", 1, ["participacion_eeuu"], _fred_simple("participacion_eeuu", "CIVPART")),
     Grupo("FRED DCOILBRENTEU", 1, ["brent"], _fred_simple("brent", "DCOILBRENTEU")),
     Grupo("BCRA reservas + compras", 1, ["reservas_bcra", "compras_bcra"], _grupo_bcra),
+    # Componente de las reservas netas (v2.56): reservas_netas_bcra = brutas - encajes (derivado).
+    Grupo("BCRA encajes en USD", 1, ["encajes_usd_bcra"],
+          lambda desde: {"encajes_usd_bcra": bcra_serie(BCRA_ID_ENCAJES_USD, desde)}),
     Grupo("BCRA ITCRM (Excel)", 1, ["itcrm"], lambda desde: {"itcrm": itcrm_serie(desde)}),
     # CER (v2.49, 2026-10-14): tarjeta + insumo de la TIR real de los bonos CER (tir_bonos.py).
     Grupo("BCRA CER", 1, ["cer"], lambda desde: {"cer": bcra_serie(BCRA_ID_CER, desde)}),
@@ -641,8 +677,11 @@ GRUPOS = [
           lambda desde: {"ust_10y_pct": list(yf_cierres("^TNX", desde).items())}),
     Grupo("yfinance ^IRX", 1, ["tbill_3m"],
           lambda desde: {"tbill_3m": list(yf_cierres("^IRX", desde).items())}),
+    # S&P Merval: S&P lo calculo hasta el 16-10-2026 (Yahoo ^MERV quedo ahi). Solo backfill de su historia.
     Grupo("yfinance ^MERV", 1, ["merval"],
-          lambda desde: {"merval": list(yf_cierres("^MERV", desde).items())}),
+          lambda desde: {"merval": list(yf_cierres("^MERV", desde).items())}, refresco=False),
+    # MSCI Merval (desde el 19-10-2026, lo publica BYMA): cierres de Rava, nunca antes del lanzamiento.
+    Grupo("Rava MSCI Merval", 1, ["msci_merval"], lambda desde: {"msci_merval": msci_merval_rava(desde)}),
     Grupo("yfinance RSP/SPY", 1, ["sp500_concentracion_pct"],
           lambda desde: {"sp500_concentracion_pct": yf_ratio("RSP", "SPY", desde, 100.0)}),
     Grupo("yfinance EEM/SPY", 1, ["em_vs_sp500_ratio"],
@@ -686,8 +725,71 @@ GRUPOS = [
     # en pesos y la intra sector publico), solo titulos en moneda extranjera.
     Grupo("Sec. Finanzas vencimientos 12m en moneda extranjera", 3, ["vencimientos_me_12m"],
           lambda desde: {"vencimientos_me_12m": vencimientos_12m(desde)}),
+    # 2026-11-06 (cargas cortadas): antes solo la cargaba backfill_deuda_externa.py a mano. Mismo
+    # reporte trimestral de la Secretaria de Finanzas que vencimientos_me_12m; trae la serie completa.
+    Grupo("Sec. Finanzas deuda externa (% del total)", 3, ["deuda_externa_pct"],
+          lambda desde: {"deuda_externa_pct": _solo_desde(_deuda_externa(), desde)}),
     Grupo("FRED BAA10Y", 3, ["baa_spread"], _fred_simple("baa_spread", "BAA10Y")),
 ]
+
+
+def indicadores_refresco(tanda: int | None = None) -> list[str]:
+    """Los indicadores que intenta un refresco (sin --backfill ni --indicador):
+    la API los usa para anotar el error si la corrida entera falla (v2.52)."""
+    return [i for g in GRUPOS if g.refresco and (tanda is None or g.tanda == tanda) for i in g.indicadores]
+
+
+# ------------------------------------------------------------ calendario (v2.52)
+FRED_API = "https://api.stlouisfed.org/fred"
+CALENDARIO_DIAS_ATRAS = 120   # tambien las fechas pasadas: sirven para comparar contra cuando entro el dato
+CALENDARIO_LIMITE = 40
+
+
+def _fred_json(ruta: str, **params) -> dict:
+    clave = fred_api_key()
+    if not clave:
+        raise FaltaClave("falta FRED_API_KEY (variable de entorno o keyring pwos/fred_api_key)")
+    r = requests.get(f"{FRED_API}/{ruta}", params={**params, "api_key": clave, "file_type": "json"},
+                     headers=_UA, timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+
+def fechas_release_fred(serie_id: str, hoy: date) -> tuple[str, list[str]]:
+    """(nombre de la publicacion, fechas de publicacion pasadas recientes y
+    futuras programadas) de la publicacion de FRED a la que pertenece la serie."""
+    rel = _fred_json("series/release", series_id=serie_id)["releases"][0]
+    fechas = _fred_json("release/dates", release_id=rel["id"],
+                        realtime_start=(hoy - timedelta(days=CALENDARIO_DIAS_ATRAS)).isoformat(),
+                        realtime_end="9999-12-31", include_release_dates_with_no_data="true",
+                        sort_order="asc", limit=CALENDARIO_LIMITE)["release_dates"]
+    return f"FRED: {rel['name']}", [f["date"] for f in fechas]
+
+
+def actualizar_calendario_fred(con, en_catalogo: set[str]) -> dict:
+    """Calendario de FRED de los indicadores no diarios (cargas_macro.FRED_CALENDARIO).
+    Un fallo no corta la corrida: queda en el resumen y la proxima sale estimada."""
+    hoy = cm.hoy_ar()
+    por_serie, out = {}, {"indicadores": 0, "fechas": 0, "errores": []}
+    for ind_id, serie in cm.FRED_CALENDARIO.items():
+        if ind_id not in en_catalogo:
+            continue
+        try:
+            if serie not in por_serie:
+                por_serie[serie] = fechas_release_fred(serie, hoy)
+            fuente, fechas = por_serie[serie]
+        except Exception as e:
+            out["errores"].append(f"{ind_id}: {enmascarar(f'{type(e).__name__}: {e}')[:150]}")
+            continue
+        con.execute("BEGIN;")
+        try:
+            out["fechas"] += cm.guardar_calendario(con, ind_id, fechas, fuente, hoy)
+            con.execute("COMMIT;")
+            out["indicadores"] += 1
+        except Exception as e:
+            con.execute("ROLLBACK;")
+            out["errores"].append(f"{ind_id}: {type(e).__name__}: {e}"[:150])
+    return out
 
 
 # ------------------------------------------------------------ carga
@@ -695,12 +797,8 @@ def hacer_backup(db_path: Path) -> None:
     backup_dir = db_path.parent / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
     backup_path = backup_dir / f"pwos_backup_pre-indicadores-macro_{datetime.now():%Y-%m-%d_%H%M%S}.db"
-    shutil.copy2(db_path, backup_path)
-    con = sqlite3.connect(backup_path)
-    ok = con.execute("PRAGMA integrity_check;").fetchone()[0]
-    con.close()
-    if ok != "ok":
-        raise RuntimeError(f"Backup corrupto (integrity_check={ok}), abortando")
+    # API de backup de SQLite, no copia del archivo: consistente aunque otro proceso escriba (2026-11-06).
+    backup_consistente(db_path, backup_path)
     print(f"Backup OK: {backup_path.name} (integrity_check=ok)")
 
 
@@ -722,7 +820,7 @@ def sembrar_desde_benchmarks(con) -> list[dict]:
             "SELECT 1 FROM macro_historico WHERE clave = ? AND fecha = ?;", (ind_id, im.fecha_iso(fila[1]))
         ).fetchone()
         if not ya_esta:
-            resumenes.append(im.upsert_serie(con, ind_id, [(fila[1], fila[0])]))
+            resumenes.append(im.upsert_serie(con, ind_id, [(fila[1], fila[0])], origen="backfill"))
     return resumenes
 
 
@@ -735,6 +833,7 @@ def ejecutar(db_path: Path, tanda: int | None, backfill: bool, indicador: str | 
     elif not backfill:
         grupos = [g for g in grupos if g.refresco]
     desde = None if backfill else (date.today() - timedelta(days=DIAS_REFRESCO)).isoformat()
+    origen = "backfill" if backfill else "macro"   # camino en indicadores_cargas (v2.52)
 
     hacer_backup(db_path)
     con = sqlite3.connect(db_path, isolation_level=None)
@@ -755,16 +854,18 @@ def ejecutar(db_path: Path, tanda: int | None, backfill: bool, indicador: str | 
             except Exception as e:
                 msg = enmascarar(f"{type(e).__name__}: {e}")[:300]
                 print(f"  FALLO la fuente: {msg}")
+                fallidos = [i for i in g.indicadores if not indicador or i == indicador]
                 resumen += [{"indicador": i, "filas_nuevas": 0, "filas_actualizadas": 0, "sin_cambio": 0,
                              "descartadas": 0, "ultima_fecha": None, "cambios": [], "error": msg}
-                            for i in g.indicadores if not indicador or i == indicador]
+                            for i in fallidos]
+                cm.registrar_error(con, [i for i in fallidos if i in en_catalogo], origen, msg)
                 continue
             con.execute("BEGIN;")
             try:
                 for ind_id, puntos in series.items():
                     if (indicador and ind_id != indicador) or ind_id not in en_catalogo:
                         continue
-                    r = im.upsert_serie(con, ind_id, puntos)
+                    r = im.upsert_serie(con, ind_id, puntos, origen=origen)
                     resumen.append(r)
                     print(f"  {ind_id}: {r['filas_nuevas']} nuevas, {r['filas_actualizadas']} actualizadas, "
                           f"{r['sin_cambio']} sin cambio, {r['descartadas']} descartadas, "
@@ -777,6 +878,8 @@ def ejecutar(db_path: Path, tanda: int | None, backfill: bool, indicador: str | 
                 msg = f"{type(e).__name__}: {e}"[:300]
                 print(f"  FALLO al guardar (rollback del grupo): {msg}")
                 resumen += [{"indicador": i, "error": msg} for i in g.indicadores]
+                # El rollback se llevo tambien los intentos del grupo: se anota el error.
+                cm.registrar_error(con, [i for i in g.indicadores if i in en_catalogo], origen, msg)
 
         if backfill and not indicador:
             print("=== Valores actuales de benchmarks_macro -> historial ===")
@@ -786,12 +889,28 @@ def ejecutar(db_path: Path, tanda: int | None, backfill: bool, indicador: str | 
                     print(f"  {r['indicador']}: {r['filas_nuevas']} nuevas, {r['filas_actualizadas']} actualizadas")
             con.execute("COMMIT;")
 
+        if not backfill and not indicador:
+            print("=== Calendario de publicaciones (FRED) ===")
+            cal = actualizar_calendario_fred(con, en_catalogo)
+            print(f"  {cal['indicadores']} indicadores, {cal['fechas']} fechas nuevas, {len(cal['errores'])} errores")
+            for e in cal["errores"]:
+                print(f"    {e}")
+            podados = cm.podar(con)
+            if podados:
+                print(f"  indicadores_cargas: {podados} intentos de mas de {cm.RETENCION_DIAS} dias borrados")
+
         ok = con.execute("PRAGMA quick_check;").fetchone()[0]
         if ok != "ok":
             raise RuntimeError(f"quick_check={ok}")
     finally:
         con.close()
     return resumen
+
+
+def cargar(db_path: Path = DB_PATH) -> list[dict]:
+    """Refresco completo (lo que corre n8n a las 19 h): misma firma que el resto
+    de los cargadores, para que puesta_al_dia lo reejecute si no corrio."""
+    return ejecutar(Path(db_path), None, False, None)
 
 
 def main() -> None:

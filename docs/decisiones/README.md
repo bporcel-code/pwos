@@ -53,6 +53,7 @@ Cada ADR vive en su propio archivo en [`adr/`](adr/), con la forma `ADR-NNN-titu
 | [031](adr/ADR-031-tir-en-unidades-comparables.md) | TIR propia en unidades comparables: real para CER, USD para dollar-linked | Aceptada | 2026-10-14 |
 | [032](adr/ADR-032-contenedores-compartidos.md) | Contenedores compartidos: porcentaje de propiedad aplicado al valuar | Aceptada | 2026-10-26 |
 | [033](adr/ADR-033-valuacion-en-vivo-cierre-para-historia.md) | Valuación en vivo durante la rueda, cierre diario para la historia | Aceptada | 2026-10-27 |
+| [034](adr/ADR-034-umbral-en-dos-escalones-y-graficos-por-significado.md) | Umbral en dos escalones (amarillo y rojo), una sola regla de color y gráficos por significado | Aceptada | 2026-11-10 |
 
 *Las fechas "anterior a 2026-07-04" corresponden a decisiones tomadas antes del primer commit del repo. La numeración sigue el orden en que se registraron los ADRs, no siempre la fecha exacta de la decisión.*
 

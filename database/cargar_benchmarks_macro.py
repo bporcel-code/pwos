@@ -67,7 +67,9 @@ from pathlib import Path
 import requests
 import yfinance as yf
 
+import cargas_macro as cm
 import indicadores_macro as im
+from backup_sqlite import backup_consistente
 import configuracion
 
 # En el contenedor pwos-api, database/pwos.db es el bind mount a V: y
@@ -79,8 +81,11 @@ DB_PATH = configuracion.ruta_db()
 INFLACION_INTERANUAL_URL = "https://api.argentinadatos.com/v1/finanzas/indices/inflacionInteranual"
 INFLACION_MENSUAL_URL = "https://api.argentinadatos.com/v1/finanzas/indices/inflacion"
 MEP_HIST_URL = "https://api.argentinadatos.com/v1/cotizaciones/dolares/bolsa"
+# 2026-11-06: el BCRA renombro el archivo; el viejo (historico-relevamiento-...) sigue respondiendo
+# HTTP 200 pero quedo congelado el 03-09 con el REM de agosto. La URL vigente sale del link de
+# bcra.gob.ar/PublicacionesEstadisticas/Relevamiento_Expectativas_de_Mercado.asp.
 REM_XLSX_URL = ("https://www.bcra.gob.ar/archivos/Pdfs/PublicacionesEstadisticas/"
-                "informes/historico-relevamiento-expectativas-mercado.xlsx")
+                "informes/relevamiento-expectativas-mercado-historico.xlsx")
 BLS_CPI_URL = "https://api.bls.gov/publicAPI/v1/timeseries/data/"
 BLS_CPI_SERIE = "CUUR0000SA0"  # CPI-U, US city average, all items, NOT seasonally adjusted
 NYFED_RATES_URL = "https://markets.newyorkfed.org/api/rates/all/latest.json"
@@ -98,12 +103,8 @@ def hacer_backup(db_path: Path) -> None:
     backup_dir = db_path.parent / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
     backup_path = backup_dir / f"pwos_backup_pre-benchmarks-macro_{datetime.now():%Y-%m-%d_%H%M%S}.db"
-    shutil.copy2(db_path, backup_path)
-    con = sqlite3.connect(backup_path)
-    ok = con.execute("PRAGMA integrity_check;").fetchone()[0]
-    con.close()
-    if ok != "ok":
-        raise RuntimeError(f"Backup corrupto (integrity_check={ok}), abortando")
+    # API de backup de SQLite, no copia del archivo: consistente aunque otro proceso escriba (2026-11-06).
+    backup_consistente(db_path, backup_path)
     print(f"Backup OK: {backup_path.name} (integrity_check=ok)")
 
 
@@ -450,11 +451,7 @@ def probabilidades_proxima_reunion(settle_map: dict[str, float], reunion: date, 
     }
 
 
-def obtener_fed() -> dict | None:
-    # Modo demo: todo a la fecha de corte (configuracion.hoy()) -- EFFR vigente,
-    # proxima reunion desde el corte y liquidaciones de CME de ese dia --, no al
-    # dia en que se genera la demo. En modo real, el ultimo dato.
-    corte = configuracion.hoy() if configuracion.es_demo() else None
+def _effr_nyfed(corte: date | None) -> dict | None:
     if corte:
         r = requests.get(NYFED_EFFR_BUSQUEDA_URL, headers=_UA, timeout=20,
                          params={"startDate": (corte - timedelta(days=14)).isoformat(), "endDate": corte.isoformat()})
@@ -462,7 +459,36 @@ def obtener_fed() -> dict | None:
         r = requests.get(NYFED_RATES_URL, headers=_UA, timeout=20)
     r.raise_for_status()
     tasas = [x for x in r.json().get("refRates", []) if x.get("type") == "EFFR"]
-    effr = max(tasas, key=lambda x: x["effectiveDate"]) if tasas else None
+    return max(tasas, key=lambda x: x["effectiveDate"]) if tasas else None
+
+
+def _effr_fred() -> dict | None:
+    """Respaldo (2026-11-06, la API de la NY Fed redirigia a su error 500): la
+    misma EFFR que publica la NY Fed, desde FRED (con un dia de atraso), y la
+    banda objetivo (DFEDTARL/DFEDTARU). Mismas claves que la respuesta de la NY Fed."""
+    import cargar_indicadores_macro as cim
+    desde = (date.today() - timedelta(days=30)).isoformat()
+    effr = cim.fred_serie("EFFR", desde)
+    if not effr:
+        return None
+    piso, techo = cim.fred_serie("DFEDTARL", desde), cim.fred_serie("DFEDTARU", desde)
+    return {"effectiveDate": effr[-1][0], "percentRate": effr[-1][1],
+            "targetRateFrom": piso[-1][1] if piso else None, "targetRateTo": techo[-1][1] if techo else None}
+
+
+def obtener_fed() -> dict | None:
+    # Modo demo: todo a la fecha de corte (configuracion.hoy()) -- EFFR vigente,
+    # proxima reunion desde el corte y liquidaciones de CME de ese dia --, no al
+    # dia en que se genera la demo. En modo real, el ultimo dato.
+    corte = configuracion.hoy() if configuracion.es_demo() else None
+    error_nyfed = None
+    try:
+        effr = _effr_nyfed(corte)
+    except Exception as e:
+        if corte:
+            raise                      # la demo no usa respaldo: el corte tiene que salir de la NY Fed
+        error_nyfed = f"{type(e).__name__}: {e}"[:200]
+        effr = _effr_fred()
     if effr is None:
         return None
     detalle: dict = {
@@ -497,8 +523,14 @@ def obtener_fed() -> dict | None:
         detalle["probabilidades"] = None
         detalle["prob_error"] = str(e)[:120]
 
+    fuente = "NY Fed EFFR + futuros de fondos federales (CME)"
+    if error_nyfed:
+        # La fuente queda marcada como respaldo; el error de la NY Fed lo anota cargar() en el log.
+        fuente = "FRED EFFR (respaldo: la NY Fed no respondio) + futuros de fondos federales (CME)"
+        detalle["respaldo"] = "FRED"
+        detalle["error_nyfed"] = error_nyfed
     return {"valor_pct": effr["percentRate"], "fecha_dato": effr["effectiveDate"],
-            "fuente": "NY Fed EFFR + futuros de fondos federales (CME)", "detalle": detalle}
+            "fuente": fuente, "detalle": detalle}
 
 
 # ------------------------------------------------------- Riesgo pais (EMBI+)
@@ -533,7 +565,7 @@ def rem_devaluacion_pct(detalle: dict | None) -> float | None:
     return (tc_prox / tc_actual - 1) * 100
 
 
-def append_macro_historico(con, clave: str, fecha: str, valor: float | None) -> None:
+def append_macro_historico(con, clave: str, fecha: str, valor: float | None, origen: str | None = None) -> None:
     """Agrega una observacion a la serie de `macro_historico`. Desde la
     Epica 21 (2026-09-29) delega en `indicadores_macro.upsert_serie`:
     `clave` tiene que estar en `indicadores_catalogo`, un dato revisado
@@ -543,18 +575,30 @@ def append_macro_historico(con, clave: str, fecha: str, valor: float | None) -> 
     (rem_devaluacion_esperada_12m); el resto entra solo por
     `upsert_benchmark`."""
     if valor is None:
+        if origen:
+            cm.registrar_error(con, [clave], origen, "la fuente no devolvio dato")
         return
-    r = im.upsert_serie(con, clave, [(fecha, valor)])
+    r = im.upsert_serie(con, clave, [(fecha, valor)], origen=origen)
     if r["filas_actualizadas"]:
         print(f"  {clave}: historial revisado {r['cambios']}")
 
 
-def upsert_benchmark(con, clave: str, dato: dict | None, ahora: str) -> None:
+def indicadores_de_claves(con, claves) -> list[str]:
+    """Indicadores del catalogo que entran por estas claves de benchmarks_macro
+    (+ rem_devaluacion_esperada_12m, que sale del detalle del REM)."""
+    ids = [i for i in (im.id_por_clave_benchmark(con, c) for c in claves) if i]
+    return ids + (["rem_devaluacion_esperada_12m"] if "rem" in claves else [])
+
+
+def upsert_benchmark(con, clave: str, dato: dict | None, ahora: str, origen: str | None = None) -> None:
     """UPSERT generico sobre `benchmarks_macro` (clave/valor_pct/fecha_dato/
     fuente/detalle_json). Publica (sin `_`) porque `cargar_indicadores_
     economia_real.py` (Epica 16, 2026-09-15) y cargar_zpindex.py la reusan
     tal cual -- misma tabla, mismo mecanismo, solo cambian los fetchers --
     en vez de duplicar el UPSERT en un segundo modulo.
+
+    `origen` (v2.52): el camino de carga; si viene, el intento queda en
+    `indicadores_cargas` (sin dato = intento fallido, "la fuente no devolvio dato").
 
     Epica 21 (2026-09-29): si `indicadores_catalogo` tiene un indicador
     con `clave_benchmark` = esta clave, el mismo dato (sin el redondeo a 3
@@ -563,6 +607,9 @@ def upsert_benchmark(con, clave: str, dato: dict | None, ahora: str) -> None:
     en `cargar()` y el append explicito de los otros 2 cargadores."""
     if dato is None:
         print(f"  {clave}: SIN DATO, no se actualiza el registro existente (si lo hay).")
+        if origen:
+            cm.registrar_error(con, [i for i in [im.id_por_clave_benchmark(con, clave)] if i], origen,
+                               "la fuente no devolvio dato")
         return
     detalle_json = json.dumps(dato["detalle"], ensure_ascii=False) if dato.get("detalle") else None
     con.execute(
@@ -583,9 +630,31 @@ def upsert_benchmark(con, clave: str, dato: dict | None, ahora: str) -> None:
 
     indicador_id = im.id_por_clave_benchmark(con, clave)
     if indicador_id:
-        r = im.upsert_serie(con, indicador_id, [(dato["fecha_dato"], dato["valor_pct"])])
+        r = im.upsert_serie(con, indicador_id, [(dato["fecha_dato"], dato["valor_pct"])], origen=origen)
         estado = "nueva" if r["filas_nuevas"] else ("revisada" if r["filas_actualizadas"] else "sin cambio")
         print(f"    historial {indicador_id} @ {dato['fecha_dato']}: {estado}")
+
+
+# El historial de cada benchmark lo escribe `upsert_benchmark` segun
+# `indicadores_catalogo.clave_benchmark` (Epica 21). A nivel de modulo desde la v2.52: la API
+# los usa para anotar el error si la corrida entera falla.
+ORIGEN = "benchmarks"
+PASOS = [
+    ("Inflacion Argentina interanual", "inflacion_ars_interanual", obtener_inflacion_interanual),
+    ("Inflacion Argentina mensual", "inflacion_ars_mensual", obtener_inflacion_mensual),
+    ("Devaluacion del peso interanual (USD MEP)", "devaluacion_ars_interanual", obtener_devaluacion_interanual),
+    ("S&P 500 interanual", "sp500_interanual", obtener_sp500_interanual),
+    ("UST 10Y", "ust_10y_pct", obtener_ust_10y),
+    ("T-Bill 3M (tasa libre de riesgo, frontera RV)", "tbill_3m_pct", obtener_tbill_3m),
+    ("Concentracion S&P 500 (RSP/SPY)", "sp500_concentracion_pct", obtener_sp500_concentracion),
+    ("Emergentes vs. S&P 500 (EEM/SPY)", "em_vs_sp500_ratio", obtener_em_vs_sp500),
+    # ("Merval", "merval", obtener_merval): fuera desde el 2026-11-06. El S&P Merval dejo de calcularse
+    # el 16-10; el MSCI Merval entra por cargar_indicadores_macro.py (Rava). La fila de benchmarks_macro queda.
+    ("REM (BCRA) -- inflacion esperada / TAMAR / tipo de cambio", "rem", obtener_rem_bcra),
+    ("CPI EEUU interanual (BLS)", "us_cpi_interanual", obtener_us_cpi_interanual),
+    ("Fed -- EFFR + expectativa proxima reunion", "fed", obtener_fed),
+    ("Riesgo pais Argentina (EMBI+)", "riesgo_pais_ar", obtener_riesgo_pais),
+]
 
 
 def cargar(db_path: Path = DB_PATH) -> None:
@@ -601,33 +670,25 @@ def cargar(db_path: Path = DB_PATH) -> None:
         # El historial de cada benchmark lo escribe `upsert_benchmark`
         # segun `indicadores_catalogo.clave_benchmark` (Epica 21) -- ya no
         # hay una 4ta columna a mano aca.
-        pasos = [
-            ("Inflacion Argentina interanual", "inflacion_ars_interanual", obtener_inflacion_interanual),
-            ("Inflacion Argentina mensual", "inflacion_ars_mensual", obtener_inflacion_mensual),
-            ("Devaluacion del peso interanual (USD MEP)", "devaluacion_ars_interanual", obtener_devaluacion_interanual),
-            ("S&P 500 interanual", "sp500_interanual", obtener_sp500_interanual),
-            ("UST 10Y", "ust_10y_pct", obtener_ust_10y),
-            ("T-Bill 3M (tasa libre de riesgo, frontera RV)", "tbill_3m_pct", obtener_tbill_3m),
-            ("Concentracion S&P 500 (RSP/SPY)", "sp500_concentracion_pct", obtener_sp500_concentracion),
-            ("Emergentes vs. S&P 500 (EEM/SPY)", "em_vs_sp500_ratio", obtener_em_vs_sp500),
-            ("Merval", "merval", obtener_merval),
-            ("REM (BCRA) -- inflacion esperada / TAMAR / tipo de cambio", "rem", obtener_rem_bcra),
-            ("CPI EEUU interanual (BLS)", "us_cpi_interanual", obtener_us_cpi_interanual),
-            ("Fed -- EFFR + expectativa proxima reunion", "fed", obtener_fed),
-            ("Riesgo pais Argentina (EMBI+)", "riesgo_pais_ar", obtener_riesgo_pais),
-        ]
-        for titulo, clave, fn in pasos:
+        for titulo, clave, fn in PASOS:
             print(f"=== {titulo} ===")
             try:
                 dato = fn()
-                upsert_benchmark(con, clave, dato, ahora)
+                if dato and (dato.get("detalle") or {}).get("error_nyfed"):
+                    # Respaldo de la EFFR: la falla de la NY Fed queda en el log antes del intento bueno.
+                    cm.registrar_error(con, ["effr"], ORIGEN, "NY Fed: " + dato["detalle"]["error_nyfed"])
+                upsert_benchmark(con, clave, dato, ahora, origen=ORIGEN)
                 if clave == "rem" and dato is not None:
                     # Unico indicador sin fila propia en benchmarks_macro:
                     # se deriva del detalle del REM.
                     deval_pct = rem_devaluacion_pct(dato.get("detalle"))
-                    append_macro_historico(con, "rem_devaluacion_esperada_12m", dato["fecha_dato"], deval_pct)
+                    append_macro_historico(con, "rem_devaluacion_esperada_12m", dato["fecha_dato"], deval_pct,
+                                           origen=ORIGEN)
+                elif clave == "rem":
+                    cm.registrar_error(con, ["rem_devaluacion_esperada_12m"], ORIGEN, "la fuente no devolvio dato")
             except Exception as e:
                 print(f"  FALLO: {e}")
+                cm.registrar_error(con, indicadores_de_claves(con, [clave]), ORIGEN, f"{type(e).__name__}: {e}")
 
         rotos = con.execute("PRAGMA foreign_key_check;").fetchall()
         if rotos:

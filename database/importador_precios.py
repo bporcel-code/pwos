@@ -25,13 +25,13 @@ Salvaguardas (mismo patron que los importadores de brokers):
   UTC y despues de las 21:00 ART `date.today()` ya es "manana".
 """
 
-import shutil
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import cargar_usd_a3500
+from backup_sqlite import backup_consistente
 
 from dry_run_precios import (
     DB_PATH,
@@ -70,12 +70,10 @@ def hacer_backup(fecha: date):
         # estado previo a cualquier escritura del dia), nunca se pisa.
         print(f"Backup del dia ya existe ({backup_path.name}) - corrida repetida, se conserva el original.")
         return
-    shutil.copy2(DB_PATH, backup_path)
-    con = sqlite3.connect(backup_path)
-    ok = con.execute("PRAGMA integrity_check;").fetchone()[0]
-    con.close()
-    if ok != "ok":
-        raise RuntimeError(f"Backup corrupto (integrity_check={ok}), abortando")
+    # 2026-11-07: backup con la API de SQLite (backup_sqlite.backup_consistente),
+    # no shutil.copy2: copiar el archivo mientras otro job de n8n escribe deja
+    # una copia rota (paso el 02-11). backup_consistente ya verifica la copia.
+    backup_consistente(DB_PATH, backup_path)
     print(f"Backup OK: {backup_path.name} (integrity_check=ok)")
 
 

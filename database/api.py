@@ -83,6 +83,7 @@ from alquileres import crear_alquiler
 from valuaciones import crear_valuacion, valuacion_vigente, listar_valor_inmuebles, valor_inmuebles_usd
 from pasivos import crear_pago_pasivo, listar_pasivos, saldo_total_pasivos_usd
 from flujo_inmueble import flujo_inmueble, PropiedadNoAplicaError, TASA_DESCUENTO_DEFAULT
+from rentabilidad_inmuebles import rentabilidad_inmuebles
 from snapshot_portafolio import armar_snapshot
 from tesis_umbrales import (
     crear_umbral, listar_umbrales_de_tesis, eliminar_umbral, eliminar_umbrales_de_tesis,
@@ -91,8 +92,12 @@ from brecha_cambiaria import brecha_ccl_mep_historico
 from alertas_umbrales import chequear_umbrales
 from cargar_mercado_renta_fija_historico import listar_historico as listar_historico_rf
 from ratio_bonos import ratio_historico, tickers_con_historial
-from cargar_benchmarks_macro import listar_macro_historico, rem_devaluacion_pct
+from cargar_benchmarks_macro import rem_devaluacion_pct
 import indicadores_macro
+import series_clases_activo
+import bitacora_cartera
+import patrimonio_diario
+import cargas_macro
 from calendario_flujo import calendario_flujo_mensual, flujos_otros_pasivos
 import flujo_estimado
 import conciliar_flujos
@@ -1167,6 +1172,40 @@ def flujo_inmueble_endpoint(alias: str, tasa: float = TASA_DESCUENTO_DEFAULT):
         con.close()
 
 
+@app.get("/api/rentabilidad-inmuebles")
+def rentabilidad_inmuebles_endpoint():
+    """Rentabilidad real en USD de cada propiedad activo_fisico (precios
+    inmobiliarios, etapa 3, 2026-11-20): por mes, current yield sobre la
+    tasacion fija y yield on cost; ultimos 12 meses bruta y neta parcial (sin
+    impuestos); contrato vigente a MEP de hoy; ajustes del contrato contra el
+    IPC trimestral en las dos alineaciones, serrucho y punta a punta; indice y
+    rentabilidad de Zonaprop Cordoba al lado. Solo lectura, al vuelo (ver
+    rentabilidad_inmuebles.py)."""
+    con = _conectar()
+    try:
+        return rentabilidad_inmuebles(con)
+    finally:
+        con.close()
+
+
+@app.get("/api/comisiones-brokers")
+def comisiones_brokers_endpoint(tamanio: float = 1000):
+    """Comisiones por broker (ticket de comisiones, etapa 4, 2026-11-23):
+    (a) recomendacion por tipo de activo (broker mas barato para el tamanio
+    habitual y ahorro anual con el volumen real), (b) matriz broker x tipo
+    con el costo de ida y vuelta para `tamanio` USD, (c) auditoria del
+    tarifario contra lo cobrado y (d) lo pagado. Solo lectura, al vuelo
+    (comisiones_brokers.py)."""
+    from comisiones_brokers import comisiones_brokers
+    if not 0 < tamanio <= 10_000_000:
+        raise HTTPException(status_code=400, detail="tamanio tiene que ser un monto positivo en USD")
+    con = _conectar()
+    try:
+        return comisiones_brokers(con, tamanio)
+    finally:
+        con.close()
+
+
 class TesisUmbralBody(BaseModel):
     tesis_tabla: str
     tesis_id: int
@@ -1226,7 +1265,9 @@ def umbrales_cruzados_endpoint(tesis_tabla: str | None = None, tesis_id: int | N
     evaluacion completa (no solo los cruzados), el front decide que
     mostrar. `tesis_tabla` opcional (cada bitacora pide solo lo suyo
     para el badge de todas sus tarjetas) + `tesis_id` opcional (una
-    tarjeta puntual pidiendo el detalle de sus propios umbrales)."""
+    tarjeta puntual pidiendo el detalle de sus propios umbrales). Con el
+    dato del indicador vencido (v2.51): `dato_vencido` true, `cruzado` null
+    y lo que diria el dato viejo en `cruzado_dato_vencido`."""
     con = _conectar()
     try:
         return chequear_umbrales(con, tesis_tabla=tesis_tabla, tesis_id=tesis_id)
@@ -2681,6 +2722,22 @@ MACRO_REFRESH_SCRIPT = "cargar_benchmarks_macro.py"
 MACRO_REFRESH_TIMEOUT_SEG = 120  # xlsx del BCRA + BLS + NY Fed + cme-fedwatch + yfinance
 
 
+def _anotar_corrida_fallida(origen: str, desde, error: str, tanda: int | None = None) -> None:
+    """v2.52: la corrida entera de un cargador fallo (timeout, traceback,
+    conexion cortada) -> error en indicadores_cargas para cada indicador de ese
+    camino que no llego a registrar nada. Nunca tapa el error original."""
+    try:
+        con = _conectar()
+        try:
+            with con:
+                cargas_macro.registrar_corrida_fallida(
+                    con, origen, cargas_macro.indicadores_del_camino(con, origen, tanda), desde, error)
+        finally:
+            con.close()
+    except Exception as e:
+        print(f"(no se pudo anotar la corrida fallida de {origen}: {type(e).__name__}: {e})")
+
+
 @app.post("/api/refrescar-macro")
 def refrescar_macro():
     """Corre cargar_benchmarks_macro.py como subproceso -- refresca
@@ -2692,6 +2749,7 @@ def refrescar_macro():
     por benchmark. No necesita credenciales (todas las fuentes son
     publicas sin key) -- corre bien dentro del contenedor. Pensado para
     n8n, cadencia diaria."""
+    desde = cargas_macro.ahora_utc()
     try:
         resultado = subprocess.run(
             [sys.executable, MACRO_REFRESH_SCRIPT],
@@ -2701,6 +2759,7 @@ def refrescar_macro():
             timeout=MACRO_REFRESH_TIMEOUT_SEG,
         )
     except subprocess.TimeoutExpired:
+        _anotar_corrida_fallida("benchmarks", desde, f"la corrida no termino en {MACRO_REFRESH_TIMEOUT_SEG}s (timeout)")
         raise HTTPException(
             status_code=504,
             detail=f"refresco macro no termino en {MACRO_REFRESH_TIMEOUT_SEG}s (timeout)",
@@ -2712,6 +2771,8 @@ def refrescar_macro():
         "stderr": resultado.stderr,
     }
     if resultado.returncode != 0:
+        _anotar_corrida_fallida("benchmarks", desde, "la corrida termino con error: "
+                                + (resultado.stderr.strip().splitlines() or ["sin detalle"])[-1][:300])
         raise HTTPException(status_code=500, detail=cuerpo)
     return cuerpo
 
@@ -2730,6 +2791,7 @@ def refrescar_indicadores_economia_real():
     esto es cadencia MENSUAL -- pensado para un Schedule Trigger de n8n
     propio, separado del resto (los datos no cambian entre corridas del
     mismo mes, correrlo mas seguido no aporta nada)."""
+    desde = cargas_macro.ahora_utc()
     try:
         resultado = subprocess.run(
             [sys.executable, ECONOMIA_REAL_SCRIPT],
@@ -2739,6 +2801,7 @@ def refrescar_indicadores_economia_real():
             timeout=ECONOMIA_REAL_TIMEOUT_SEG,
         )
     except subprocess.TimeoutExpired:
+        _anotar_corrida_fallida("economia_real", desde, f"la corrida no termino en {ECONOMIA_REAL_TIMEOUT_SEG}s (timeout)")
         raise HTTPException(
             status_code=504,
             detail=f"refresco de indicadores de economia real no termino en {ECONOMIA_REAL_TIMEOUT_SEG}s (timeout)",
@@ -2750,12 +2813,17 @@ def refrescar_indicadores_economia_real():
         "stderr": resultado.stderr,
     }
     if resultado.returncode != 0:
+        _anotar_corrida_fallida("economia_real", desde, "la corrida termino con error: "
+                                + (resultado.stderr.strip().splitlines() or ["sin detalle"])[-1][:300])
         raise HTTPException(status_code=500, detail=cuerpo)
     return cuerpo
 
 
 ZPINDEX_SCRIPT = "cargar_zpindex.py"
-ZPINDEX_TIMEOUT_SEG = 90  # 3 PDF (~1-1.5MB c/u) + hasta 12 HEAD por region para resolver la URL vigente
+# 3 PDF (~1-1.5MB c/u) + 1 HEAD por mes hacia atras (hasta 12) por region, y si no aparece, 9 variantes en los
+# ultimos 3 meses. Zonaprop tarda ~3 s por HEAD: Cordoba sin publicar desde 2026-03 lleva ~26 s y las 3 regiones
+# ~40 s (medido 2026-11-19, v2.59); 90 s quedaba justo.
+ZPINDEX_TIMEOUT_SEG = 180
 
 
 @app.post("/api/refrescar-zpindex")
@@ -2766,6 +2834,7 @@ def refrescar_zpindex():
     la fuente no publica serie pasada, "arranca de cero"). Cadencia
     MENSUAL -- mismo criterio que /api/refrescar-indicadores-economia-
     real, Schedule Trigger de n8n propio."""
+    desde = cargas_macro.ahora_utc()
     try:
         resultado = subprocess.run(
             [sys.executable, ZPINDEX_SCRIPT],
@@ -2775,6 +2844,7 @@ def refrescar_zpindex():
             timeout=ZPINDEX_TIMEOUT_SEG,
         )
     except subprocess.TimeoutExpired:
+        _anotar_corrida_fallida("zpindex", desde, f"la corrida no termino en {ZPINDEX_TIMEOUT_SEG}s (timeout)")
         raise HTTPException(
             status_code=504,
             detail=f"refresco de zpindex no termino en {ZPINDEX_TIMEOUT_SEG}s (timeout)",
@@ -2786,8 +2856,90 @@ def refrescar_zpindex():
         "stderr": resultado.stderr,
     }
     if resultado.returncode != 0:
+        _anotar_corrida_fallida("zpindex", desde, "la corrida termino con error: "
+                                + (resultado.stderr.strip().splitlines() or ["sin detalle"])[-1][:300])
         raise HTTPException(status_code=500, detail=cuerpo)
     return cuerpo
+
+
+INMOBILIARIO_SCRIPT = "cargar_inmobiliario_cierre.py"
+# ~14 paginas/Excel del Colegio de Escribanos (2 de la categoria, 12 posts + 13 xls) + listado, pagina y PDF de
+# UCEMA (~230 KB, 30 paginas): ~1-2 min medido el 2026-11-20 (v2.60).
+INMOBILIARIO_TIMEOUT_SEG = 240
+
+
+@app.post("/api/refrescar-inmobiliario")
+def refrescar_inmobiliario():
+    """Corre cargar_inmobiliario_cierre.py (v2.60, precios inmobiliarios etapa 2):
+    precios de cierre en CABA -- Colegio de Escribanos (monto medio por escritura
+    y cantidad de escrituras) y UCEMA/RE/MAX M2 Real (cierre USD/m2 y descuento
+    de negociacion). Toda la historia en cada corrida. Cadencia MENSUAL: el
+    Colegio publica ~el 22 del mes siguiente y UCEMA ~a mitad de mes (Schedule
+    Trigger de n8n propio, a fin de mes)."""
+    desde = cargas_macro.ahora_utc()
+    try:
+        resultado = subprocess.run([sys.executable, INMOBILIARIO_SCRIPT], cwd=DATABASE_DIR, capture_output=True,
+                                   text=True, timeout=INMOBILIARIO_TIMEOUT_SEG)
+    except subprocess.TimeoutExpired:
+        _anotar_corrida_fallida("inmobiliario", desde,
+                                f"la corrida no termino en {INMOBILIARIO_TIMEOUT_SEG}s (timeout)")
+        raise HTTPException(status_code=504,
+                            detail=f"refresco inmobiliario no termino en {INMOBILIARIO_TIMEOUT_SEG}s (timeout)")
+    cuerpo = {"ok": resultado.returncode == 0, "returncode": resultado.returncode,
+              "stdout": resultado.stdout, "stderr": resultado.stderr}
+    if resultado.returncode != 0:
+        _anotar_corrida_fallida("inmobiliario", desde, "la corrida termino con error: "
+                                + (resultado.stderr.strip().splitlines() or ["sin detalle"])[-1][:300])
+        raise HTTPException(status_code=500, detail=cuerpo)
+    return cuerpo
+
+
+CLASES_ACTIVO_SCRIPT = "cargar_series_clases_activo.py"
+# yfinance (^SP500TR, ACWI, ARGT: toda la historia), FRED (CPIAUCNS) y BCRA (var. 1194, 2 paginas): < 1 min
+# medido el 2026-11-21 (v2.61), mas hasta 90 s de reintentos por fuente si yfinance devuelve vacio.
+CLASES_ACTIVO_TIMEOUT_SEG = 300
+
+
+@app.post("/api/refrescar-clases-activo")
+def refrescar_clases_activo():
+    """Corre cargar_series_clases_activo.py (v2.61): los insumos nuevos de las
+    series por clase de activo (S&P 500 TR, ACWI y ARGT ajustados, CPI de EE.UU.
+    en nivel, plazo fijo en USD del BCRA). Toda la historia en cada corrida.
+    Cadencia MENSUAL (las series son mensuales; Schedule Trigger de n8n propio)."""
+    desde = cargas_macro.ahora_utc()
+    try:
+        resultado = subprocess.run([sys.executable, CLASES_ACTIVO_SCRIPT], cwd=DATABASE_DIR, capture_output=True,
+                                   text=True, timeout=CLASES_ACTIVO_TIMEOUT_SEG)
+    except subprocess.TimeoutExpired:
+        _anotar_corrida_fallida("clases_activo", desde,
+                                f"la corrida no termino en {CLASES_ACTIVO_TIMEOUT_SEG}s (timeout)")
+        raise HTTPException(status_code=504,
+                            detail=f"refresco de clases de activo no termino en {CLASES_ACTIVO_TIMEOUT_SEG}s (timeout)")
+    cuerpo = {"ok": resultado.returncode == 0, "returncode": resultado.returncode,
+              "stdout": resultado.stdout, "stderr": resultado.stderr}
+    if resultado.returncode != 0:
+        # Una fuente que falla ya quedo anotada por el cargador; esto cubre la corrida que se corta entera.
+        _anotar_corrida_fallida("clases_activo", desde, "la corrida termino con error: "
+                                + (resultado.stderr.strip().splitlines() or ["sin detalle"])[-1][:300])
+        raise HTTPException(status_code=500, detail=cuerpo)
+    return cuerpo
+
+
+@app.get("/api/series-clases-activo")
+def series_clases_activo_endpoint(clase: str | None = None, desde: str | None = None, meses: bool = True):
+    """v2.61 (2026-11-21): series mensuales en USD de retorno total por clase de
+    activo (insumo de Black-Litterman, paridad de riesgo y CVaR). Por clase:
+    indice, retorno nominal y real por mes, marcas (faltante, default,
+    cambio_de_indice, alquiler_arrastrado_Nm, sin_cpi), fuente, metodo,
+    limitaciones y confianza. `clase`: una sola (ver series_clases_activo.CLASES);
+    `desde`: AAAA-MM (el indice arranca en 100 ahi); `meses=false`: solo el resumen."""
+    con = _conectar()
+    try:
+        return series_clases_activo.series(con, clase=clase, desde=desde, incluir_meses=meses)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        con.close()
 
 
 HISTORICO_RF_SCRIPT = "cargar_mercado_renta_fija_historico.py"
@@ -2902,7 +3054,9 @@ def macro_historico_endpoint(clave: str, desde: str | None = None, hasta: str | 
     devolverlas mezcladas."""
     con = _conectar()
     try:
-        return listar_macro_historico(con, clave=clave, desde=desde, hasta=hasta)
+        # v2.61: via leer_serie, para que salgan tambien los derivados que se calculan al vuelo
+        # (merval_usd_ccl, msci_merval_usd_ccl, ...); para las claves guardadas es la misma consulta.
+        return [{"fecha": f, "valor": v} for f, v in indicadores_macro.leer_serie(con, clave, desde, hasta)]
     finally:
         con.close()
 
@@ -2918,11 +3072,13 @@ INDICADORES_MACRO_REFRESCO_TIMEOUT_SEG = 300   # FRED + BCRA + Excel ITCRM (~3,6
 INDICADORES_MACRO_BACKFILL_TIMEOUT_SEG = 900   # historia completa de un indicador (o de todos)
 
 
-def _correr_cargador_indicadores(args: list[str], timeout: int) -> dict:
+def _correr_cargador_indicadores(args: list[str], timeout: int, tanda: int | None = None,
+                                 refresco: bool = False) -> dict:
     """Corre cargar_indicadores_macro.py como subproceso (mismo patron que
     /api/refrescar-macro) y devuelve su resumen por indicador, que el
     script imprime en la linea `RESUMEN_JSON: ...`. Un fallo de UNA
     fuente no es un error del endpoint: viene como `error` en su fila."""
+    desde = cargas_macro.ahora_utc()
     try:
         resultado = subprocess.run(
             # --db explicito: la misma base que esta usando la API (mismo
@@ -2931,12 +3087,17 @@ def _correr_cargador_indicadores(args: list[str], timeout: int) -> dict:
             cwd=DATABASE_DIR, capture_output=True, text=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
+        if refresco:
+            _anotar_corrida_fallida("macro", desde, f"la corrida no termino en {timeout}s (timeout)", tanda)
         raise HTTPException(status_code=504, detail=f"cargar_indicadores_macro.py no termino en {timeout}s (timeout)")
     resumen = None
     for linea in resultado.stdout.splitlines():
         if linea.startswith("RESUMEN_JSON: "):
             resumen = json.loads(linea[len("RESUMEN_JSON: "):])
     if resultado.returncode != 0 or resumen is None:
+        if refresco:
+            _anotar_corrida_fallida("macro", desde, "la corrida termino con error: "
+                                    + (resultado.stderr.strip().splitlines() or ["sin detalle"])[-1][:300], tanda)
         raise HTTPException(status_code=500, detail={
             "returncode": resultado.returncode, "stdout": resultado.stdout[-4000:], "stderr": resultado.stderr[-4000:],
         })
@@ -2960,7 +3121,7 @@ def refrescar_indicadores_macro(tanda: int | None = None):
     de la Epica 21. Si falta la API key de FRED, sus indicadores vienen
     con error "falta FRED_API_KEY" y el resto se carga igual."""
     args = ["--tanda", str(tanda)] if tanda is not None else []
-    return _correr_cargador_indicadores(args, INDICADORES_MACRO_REFRESCO_TIMEOUT_SEG)
+    return _correr_cargador_indicadores(args, INDICADORES_MACRO_REFRESCO_TIMEOUT_SEG, tanda, refresco=True)
 
 
 @app.post("/api/backfill-indicadores-macro")
@@ -3036,6 +3197,8 @@ def config_ui_endpoint():
         "titulo": configuracion.get("titulo", default=""),
         "nombre": configuracion.get("nombre", default=""),
         "modo": "demo" if configuracion.es_demo() else "real",
+        # Nombre del vault de Obsidian para los links de la linea de tiempo (v2.62); solo en usuario.json.
+        "vault_obsidian": configuracion.get("vault_obsidian", default=None),
         "brokers": {n: {"abreviatura": b.get("abreviatura"), "color": b.get("color")}
                     for n, b in configuracion.brokers().items()},
     }
@@ -3062,10 +3225,43 @@ def indicadores_macro_endpoint():
     de observacion + delta 3m/12m + percentil 10 anios + anotacion del
     usuario (umbral/objetivo/nota) + `umbral_nivel_cruzado`,
     `umbral_d3m_cruzado` y `umbral_cruzado` (el OR) + detalle extra (REM,
-    Fed, MEP/CCL, acumulado de compras del BCRA)."""
+    Fed, MEP/CCL, acumulado de compras del BCRA) + `dias_sin_dato`,
+    `max_dias_sin_dato` y `dato_vencido` (v2.51: con el dato vencido, los
+    tres umbrales salen en null y lo que diria el dato viejo en
+    `umbral_cruzado_dato_vencido`) + (v2.52) ultima/proxima actualizacion y
+    `estado_actualizacion` (cargas_macro.agregar_actualizacion: solo agrega
+    campos, no cambia los anteriores)."""
     con = _conectar()
     try:
-        return indicadores_macro.listar_indicadores(con)
+        return cargas_macro.agregar_actualizacion(con, indicadores_macro.listar_indicadores(con))
+    finally:
+        con.close()
+
+
+@app.get("/api/calendario-datos")
+def calendario_datos_endpoint():
+    """Bloque "Calendario de datos" para el comite (v2.52): (a) problemas:
+    dato vencido, estado distinto de al_dia (incluye manual) o algun camino de
+    carga con error; (b) proximos: publicaciones esperadas en los proximos 7
+    dias (calendario de FRED o estimadas). /api/indicadores-vencidos sigue igual."""
+    con = _conectar()
+    try:
+        filas = cargas_macro.agregar_actualizacion(con, indicadores_macro.listar_indicadores(con))
+        return cargas_macro.calendario_datos(filas)
+    finally:
+        con.close()
+
+
+@app.get("/api/indicadores-vencidos")
+def indicadores_vencidos_endpoint():
+    """Indicadores activos con el dato vencido (v2.51, para el comite
+    semanal): id, nombre, fecha del ultimo dato, dias sin dato, maximo
+    esperado y fuente, el mas atrasado primero. Vencido = dias desde el fin
+    del periodo del ultimo dato > `max_dias_sin_dato` (catalogo, o el
+    default de la frecuencia)."""
+    con = _conectar()
+    try:
+        return indicadores_macro.vencidos(con)
     finally:
         con.close()
 
@@ -3104,6 +3300,85 @@ def maquina_economica_fase(semaforo: str, body: FaseMaquinaBody):
         con.close()
 
 
+class EventoBitacoraBody(BaseModel):
+    fecha: str
+    tipo: Literal["conclusion", "decision", "hipotesis", "comite", "regla"]
+    titulo: str
+    resumen: str
+    estado: Literal["vigente", "en_observacion", "rota", "cerrada", "reemplazada"] = "vigente"
+    id_ref: str | None = None
+    nota_vault: str | None = None
+    corrige_id: int | None = None
+
+
+@app.get("/api/variacion-patrimonio")
+def variacion_patrimonio():
+    """Bases de las variaciones del patrimonio del encabezado (v2.63): la fila
+    de `patrimonio_diario` del dia anterior, del mismo dia del mes anterior y
+    de la misma fecha del ano anterior (o la anterior mas cercana dentro de la
+    tolerancia). null = sin base ("—"). El patrimonio actual es el de
+    /api/resumen; la variacion la calcula el front. Incluye aportes y
+    retiros: no es rendimiento."""
+    con = _conectar()
+    try:
+        return patrimonio_diario.bases(con)
+    finally:
+        con.close()
+
+
+@app.post("/api/patrimonio-diario")
+def patrimonio_diario_registrar():
+    """Fila de hoy de la serie diaria del patrimonio, con la valuacion del
+    snapshot (al cierre). La llama el job diario de n8n que arma el snapshot.
+    Idempotente: si hoy ya tiene fila, no se pisa (`nueva: false`). Sin backup
+    por corrida: la fila es el mismo dato del snapshot JSON del dia y el backup
+    diario lo deja el job de precios (ver ESTADO)."""
+    con = _conectar()
+    try:
+        fila, nueva = patrimonio_diario.registrar_hoy(con)
+        con.commit()
+        return {"ok": True, "nueva": nueva, "fila": fila}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        con.close()
+
+
+@app.get("/api/bitacora-cartera")
+def bitacora_cartera_listar(tipo: list[str] | None = Query(None), desde: str | None = None,
+                            hasta: str | None = None, historial: bool = False,
+                            limite: int | None = Query(None, ge=1, le=1000)):
+    """Linea de tiempo de la cartera (v2.62), la mas reciente primero.
+    `tipo` se repite para varios (?tipo=decision&tipo=regla). Sin `historial`,
+    solo la ultima version de cada evento; con `historial=true`, tambien las
+    filas corregidas (`corregida_por`). `ultimo` = el evento vigente mas
+    reciente, sin filtros. `total` = cantidad antes de aplicar `limite`."""
+    con = _conectar()
+    try:
+        return bitacora_cartera.listar(con, tipo, desde, hasta, historial, limite)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        con.close()
+
+
+@app.post("/api/bitacora-cartera")
+def bitacora_cartera_cargar(body: EventoBitacoraBody):
+    """Agrega un evento. Las filas no se modifican ni se borran: para corregir
+    o cambiar el estado, una fila nueva con `corrige_id`."""
+    con = _conectar()
+    try:
+        evento = bitacora_cartera.guardar(con, **body.model_dump())
+        con.commit()
+        return {"ok": True, "evento": evento}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except sqlite3.IntegrityError as e:   # p. ej. dos correcciones a la vez de la misma fila
+        raise HTTPException(status_code=409, detail=str(e))
+    finally:
+        con.close()
+
+
 @app.get("/api/maquina-economica/{semaforo}/fases")
 def maquina_economica_fases(semaforo: str):
     """Historial de fases de un semaforo, la mas reciente primero."""
@@ -3138,6 +3413,12 @@ class AnotacionIndicadorBody(BaseModel):
     # Umbral de velocidad (v2.44), contra el delta a 3 meses.
     umbral_d3m_valor: float | None = None
     umbral_d3m_direccion: Literal["mayor_que", "menor_que"] | None = None
+    # Rojo de nivel (v2.56): segundo escalon del umbral, misma direccion.
+    rojo_valor: float | None = None
+    # Comparacion inclusiva (>= / <=) del umbral de nivel y del rojo (v2.56).
+    umbral_inclusivo: bool | None = None
+    # Rojo de velocidad (v2.57): segundo escalon del umbral de Δ3m, misma direccion y unidad.
+    rojo_d3m_valor: float | None = None
 
 
 _CAMPOS_D3M = ("umbral_d3m_valor", "umbral_d3m_direccion")
@@ -3155,6 +3436,9 @@ def indicador_macro_anotacion(indicador_id: str, body: AnotacionIndicadorBody):
         campos = body.model_dump()
         if not body.model_fields_set & set(_CAMPOS_D3M):
             for c in _CAMPOS_D3M:
+                del campos[c]
+        for c in ("rojo_valor", "umbral_inclusivo", "rojo_d3m_valor"):   # pantalla vieja que no los manda: se conservan
+            if c not in body.model_fields_set:
                 del campos[c]
         anotacion = indicadores_macro.guardar_anotacion(con, indicador_id, **campos)
         con.commit()

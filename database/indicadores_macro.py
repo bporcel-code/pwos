@@ -18,9 +18,11 @@ cargar_benchmarks_macro.py, la API y las alertas de tesis
 - `calcular_metricas` es la UNICA funcion de delta 3m/12m y percentil 10
   anios -- se calcula al vuelo desde la serie, no se guarda. Tests en
   test_indicadores_macro.py.
-- `ccl_mep_brecha_pct` es el unico indicador DERIVADO: no vive en
-  `macro_historico`, se calcula al vuelo desde `precios` (brecha_cambiaria.py,
-  mismo criterio que desde la Epica 12).
+- Los indicadores DERIVADOS (`DERIVADOS`) no viven en `macro_historico`: se
+  calculan al vuelo (la brecha desde `precios`, el resto desde otras series:
+  prima de riesgo, Merval en USD, y desde v2.56 el acumulado de 20 ruedas de
+  las compras del BCRA, las reservas netas de encajes y su cociente con los
+  vencimientos en ME).
 
 Sin FK real hacia el catalogo: las conexiones de api.py no activan
 PRAGMA foreign_keys (deuda tecnica anotada aparte en ESTADO_PWOS.md), asi
@@ -56,6 +58,16 @@ TOLERANCIA_DIAS = {"diaria": TOLERANCIA_DIAS_DIARIA, "semanal": 17}
 TOLERANCIA_MESES = {"mensual": 1, "trimestral": 2, "anual": 2}
 
 VENTANA_PERCENTIL_MESES = 120  # 10 anios
+
+# Antiguedad maxima esperada del ultimo dato, en dias corridos (v2.51, ticket
+# S5b del 2026-11-05): la edad maxima que llega a tener el dato justo antes de
+# que entre el siguiente (frecuencia + rezago de publicacion + margen; diaria
+# y semanal medidas el 2026-11-06 contra las cargas de n8n). Se cuenta
+# desde el FIN del periodo que cubre la observacion (fin_periodo), no desde
+# su fecha: las fuentes fechan distinto (el EMAE de agosto viene como 01-08,
+# la inflacion de septiembre como 30-09). Un indicador lo sobrescribe con
+# `indicadores_catalogo.max_dias_sin_dato` (NULL = este default).
+MAX_DIAS_SIN_DATO = {"diaria": 7, "semanal": 21, "mensual": 75, "trimestral": 150, "anual": 450}
 
 # Series de empleo de EEUU (v2.47) que 2020 deforma (nominas -20 millones en
 # un mes, subsidios > 6 millones): el percentil se calcula igual y la tarjeta
@@ -214,9 +226,45 @@ def calcular_metricas(serie, tipo_delta: str, frecuencia: str) -> dict:
     return out
 
 
+# ---------------------------------------------------------------- dato vencido
+def fin_periodo(fecha: date, frecuencia: str) -> date:
+    """Ultimo dia del periodo que cubre una observacion: el mes, el trimestre
+    o el anio que contiene `fecha` (sirve igual si la fuente fecha el dia 1 o
+    el ultimo). Diaria y semanal: la fecha misma."""
+    if frecuencia == "mensual":
+        return date(fecha.year, fecha.month, calendar.monthrange(fecha.year, fecha.month)[1])
+    if frecuencia == "trimestral":
+        mes = ((fecha.month - 1) // 3 + 1) * 3
+        return date(fecha.year, mes, calendar.monthrange(fecha.year, mes)[1])
+    if frecuencia == "anual":
+        return date(fecha.year, 12, 31)
+    return fecha
+
+
+def vencimiento(fecha, frecuencia: str, max_dias: int | None = None, hoy: date | None = None) -> dict:
+    """Antiguedad del ultimo dato: `dias_sin_dato` = hoy - fin del periodo
+    (nunca negativo), `max_dias_sin_dato` = el del catalogo o el default de
+    la frecuencia, `dato_vencido` = dias > max. Sin dato: no esta vencido
+    (la tarjeta ya dice "sin datos todavia")."""
+    if frecuencia not in FRECUENCIAS:
+        raise ValueError(f"frecuencia invalida: {frecuencia!r}")
+    maximo = max_dias if max_dias is not None else MAX_DIAS_SIN_DATO[frecuencia]
+    if not fecha:
+        return {"max_dias_sin_dato": maximo, "dias_sin_dato": None, "dato_vencido": False}
+    hoy = hoy or configuracion.hoy()
+    f = fecha if isinstance(fecha, date) else date.fromisoformat(str(fecha)[:10])
+    dias = max(0, (hoy - fin_periodo(f, frecuencia)).days)
+    return {"max_dias_sin_dato": maximo, "dias_sin_dato": dias, "dato_vencido": dias > maximo}
+
+
 # ---------------------------------------------------------------- catalogo
 _COLS_CATALOGO = ("id", "nombre", "seccion", "unidad", "tipo_delta", "frecuencia", "fuente",
-                  "serie_origen", "prioridad", "activo", "orden", "clave_benchmark", "decimales", "semaforo")
+                  "serie_origen", "prioridad", "activo", "orden", "clave_benchmark", "decimales", "semaforo",
+                  "max_dias_sin_dato", "grafico")
+
+# Tipo de grafico de la tarjeta (v2.56): NULL = linea con zonas; barras con signo
+# para los flujos, con el lado favorable (verde) = positivo o negativo.
+GRAFICOS = (None, "barras_positivo", "barras_negativo")
 
 
 def catalogo(con, solo_activos: bool = True) -> list[dict]:
@@ -274,12 +322,14 @@ def _serie_prima_riesgo(con, desde=None, hasta=None) -> list[tuple[str, float]]:
     return out
 
 
-def _serie_merval_usd(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+def _serie_merval_usd(con, desde=None, hasta=None, componente: str = "merval") -> list[tuple[str, float]]:
     """Merval en dolares CCL (ajuste de la Epica 21, 2026-09-30: el Merval
     en pesos nominales daba siempre un percentil alto por la inflacion) =
-    ^MERV / USD_CCL de `precios` (diaria desde 2013), contra el CCL del
-    mismo dia o el habil anterior (hasta 5 dias; si no hay, no se calcula)."""
-    merval = leer_serie(con, "merval", desde, hasta)
+    indice / USD_CCL de `precios` (diaria desde 2013), contra el CCL del
+    mismo dia o el habil anterior (hasta 5 dias; si no hay, no se calcula).
+    `componente`: "merval" (S&P Merval, hasta el 16-10-2026) o "msci_merval"
+    (MSCI Merval, desde el 19-10-2026): dos indices distintos, nunca empalmados."""
+    merval = leer_serie(con, componente, desde, hasta)
     if not merval:
         return []
     condiciones, params = ["a.ticker = 'USD_CCL'", "p.precio > 0", "p.fecha >= ?"], [
@@ -300,9 +350,204 @@ def _serie_merval_usd(con, desde=None, hasta=None) -> list[tuple[str, float]]:
     return out
 
 
+RUEDAS_ACUMULADO = 20
+
+
+def calendario_ruedas(con, desde: str | None = None, hasta: str | None = None) -> list[str]:
+    """Ruedas del BCRA = fechas con compras O con reservas (las reservas se
+    publican todos los dias habiles). Un dia con reservas y sin compras es una
+    compra que la fuente no publico (todavia), no un 0."""
+    condiciones, params = ["clave IN ('compras_bcra', 'reservas_bcra')"], []
+    if desde:
+        condiciones.append("fecha >= ?")
+        params.append(desde)
+    if hasta:
+        condiciones.append("fecha <= ?")
+        params.append(hasta)
+    return [f for (f,) in con.execute(
+        f"SELECT DISTINCT fecha FROM macro_historico WHERE {' AND '.join(condiciones)} ORDER BY fecha;", params)]
+
+
+def acumulado_ruedas(compras: dict[str, float], ruedas: list[str], n: int = RUEDAS_ACUMULADO) -> list[dict]:
+    """Acumulado movil de las compras del BCRA (v2.56, ticket S6b): en cada
+    fecha con compra publicada, la suma de las ultimas `n` ruedas del
+    calendario que terminan en ella. Una rueda sin compra publicada no suma
+    ni cuenta como 0 (queda en `faltantes`); un 0 publicado suma 0 (puede que
+    el BCRA no haya comprado) y se cuenta en `ceros`. Sin `n` ruedas de
+    calendario hacia atras (inicio de la serie), esa fecha no se calcula.
+    El calendario arranca en la primera compra publicada (las reservas tienen
+    historia mas larga: antes no hay "rueda sin publicar", hay serie que no existia).
+    Funcion pura (tests)."""
+    if not compras:
+        return []
+    inicio = min(compras)
+    ruedas = [r for r in ruedas if r >= inicio]
+    out = []
+    for i, f in enumerate(ruedas):
+        if f not in compras or i + 1 < n:
+            continue
+        ventana = ruedas[i + 1 - n:i + 1]
+        con_dato = [d for d in ventana if d in compras]
+        out.append({
+            "fecha": f, "valor": sum(compras[d] for d in con_dato), "desde": ventana[0],
+            "ruedas": n, "con_dato": len(con_dato),
+            "faltantes": [d for d in ventana if d not in compras],
+            "ceros": [d for d in con_dato if compras[d] == 0],
+        })
+    return out
+
+
+def _acumulado_compras(con, desde=None, hasta=None) -> list[dict]:
+    # Margen para que la primera fecha pedida tenga sus 20 ruedas hacia atras.
+    desde_cal = (date.fromisoformat(desde) - timedelta(days=60)).isoformat() if desde else None
+    compras = dict(leer_serie(con, "compras_bcra", desde_cal, hasta))
+    filas = acumulado_ruedas(compras, calendario_ruedas(con, desde_cal, hasta))
+    return [r for r in filas if not desde or r["fecha"] >= desde]
+
+
+def _serie_compras_20r(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+    return [(r["fecha"], r["valor"]) for r in _acumulado_compras(con, desde, hasta)]
+
+
+TOLERANCIA_COMPONENTE_DIAS = 5
+# Lo que se resta de las brutas. Si aparece una serie publica confiable (swap, pases), se suma aca.
+COMPONENTES_RESERVAS_NETAS = ("encajes_usd_bcra",)
+
+
+def _valor_hasta(fechas: list[date], valores: list[float], d: date, tolerancia: int) -> float | None:
+    """Valor de la fecha `d` o del dato anterior mas cercano, hasta `tolerancia` dias antes."""
+    i = bisect_right(fechas, d) - 1
+    if i < 0 or (d - fechas[i]).days > tolerancia:
+        return None
+    return valores[i]
+
+
+def _serie_reservas_netas(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+    """Reservas netas de encajes (v2.56) = brutas - cuentas corrientes en ME en
+    el BCRA (encajes, BCRA 1243), en cada fecha de las brutas, contra el encaje
+    del mismo dia o el anterior (hasta 5 dias; si no hay, esa fecha no se
+    calcula). NO resta el swap con China (el BCRA no publica una serie), los
+    pases (la variable 76 no los registra desde 2016) ni otros pasivos de corto
+    plazo: es una cota superior de las netas."""
+    brutas = leer_serie(con, "reservas_bcra", desde, hasta)
+    if not brutas:
+        return []
+    desde_comp = (date.fromisoformat(brutas[0][0]) - timedelta(days=TOLERANCIA_COMPONENTE_DIAS)).isoformat()
+    componentes = []
+    for clave in COMPONENTES_RESERVAS_NETAS:
+        serie = leer_serie(con, clave, desde_comp, hasta)
+        componentes.append(([date.fromisoformat(f) for f, _ in serie], [v for _, v in serie]))
+    out = []
+    for f, v in brutas:
+        d = date.fromisoformat(f)
+        restas = [_valor_hasta(fs, vs, d, TOLERANCIA_COMPONENTE_DIAS) for fs, vs in componentes]
+        if None not in restas:
+            out.append((f, v - sum(restas)))
+    return out
+
+
+def _serie_venc_reservas_netas(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+    """Vencimientos de titulos en ME a 12 meses / reservas netas (v2.56), en %:
+    en cada fecha de los vencimientos (trimestral), contra las reservas netas de
+    esa fecha o hasta 10 dias antes."""
+    venc = leer_serie(con, "vencimientos_me_12m", desde, hasta)
+    if not venc:
+        return []
+    netas = _serie_reservas_netas(con, (date.fromisoformat(venc[0][0]) - timedelta(days=15)).isoformat(), hasta)
+    fechas_n, valores_n = [date.fromisoformat(f) for f, _ in netas], [v for _, v in netas]
+    out = []
+    for f, v in venc:
+        n = _valor_hasta(fechas_n, valores_n, date.fromisoformat(f), TOLERANCIA_DIAS_DIARIA)
+        if n and n > 0:
+            out.append((f, v / n * 100))
+    return out
+
+
+# --- Zonaprop: alquiler en USD/m2 y rentabilidad bruta (v2.59) ---------------
+# Unidad media del informe: departamento de 2 ambientes / 1 dormitorio, 50 m2
+# (pagina "Unidad media" de cada edicion). Conversion con el MEP PROMEDIO del
+# mes del dato (precios, USD_MEP), coherente con ADR-001. La rentabilidad que
+# publica Zonaprop no se usa: en 2022-2024 la calculo con el dolar oficial
+# (por encima de la calculada con el MEP: hasta 1,6 pp en CABA y 3,3 pp en
+# Cordoba 2023-10, con la brecha cerca del 140%; control 2026-11-19).
+SUPERFICIE_UNIDAD_ZPINDEX_M2 = 50
+
+
+def _mep_promedio_mensual(con, desde=None, hasta=None) -> dict[str, float]:
+    """{'AAAA-MM': promedio del MEP de ese mes} desde `precios` (USD_MEP)."""
+    condiciones, params = ["a.ticker = 'USD_MEP'", "p.precio > 0"], []
+    if desde:
+        condiciones.append("p.fecha >= ?")
+        params.append(desde[:7] + "-01")
+    if hasta:
+        condiciones.append("p.fecha <= ?")
+        params.append(hasta[:7] + "-31")
+    return dict(con.execute(
+        "SELECT substr(p.fecha, 1, 7), AVG(p.precio) FROM precios p JOIN activos a ON a.id = p.activo_id "
+        f"WHERE {' AND '.join(condiciones)} GROUP BY 1;", params).fetchall())
+
+
+def _serie_alquiler_usd_m2(region: str):
+    def serie(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+        """Alquiler publicado (ARS/mes) / MEP promedio del mes / 50 m2, en
+        USD/m2 por mes. Sin MEP de ese mes, esa fecha no se calcula."""
+        alq = leer_serie(con, f"zpindex_{region}_alquiler_ars_mes", desde, hasta)
+        if not alq:
+            return []
+        mep = _mep_promedio_mensual(con, alq[0][0], alq[-1][0])
+        return [(f, v / mep[f[:7]] / SUPERFICIE_UNIDAD_ZPINDEX_M2) for f, v in alq if mep.get(f[:7])]
+    return serie
+
+
+def _serie_rentabilidad_zpindex(region: str):
+    def serie(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+        """Rentabilidad bruta anual en % = alquiler USD/m2 x 12 / venta USD/m2,
+        en cada edicion con las dos cifras (misma fecha)."""
+        venta = dict(leer_serie(con, f"zpindex_{region}_venta_usd_m2", desde, hasta))
+        return [(f, v * 12 / venta[f] * 100) for f, v in _serie_alquiler_usd_m2(region)(con, desde, hasta)
+                if venta.get(f)]
+    return serie
+
+
+# --- Escribanos CABA: monto medio por escritura en USD con el MEP (v2.60) ----
+# El Colegio publica el monto medio en USD convertido con el DOLAR OFICIAL
+# promedio: en el cepo (2019-2023) sobreestima el valor en dolares. Se rearma el
+# monto en pesos (USD publicado x su dolar) y se divide por el MEP promedio del
+# mes (ADR-001). El MEP de `precios` arranca en 2018-10: antes, sin cepo
+# (mercado unificado desde dic-2015 hasta sep-2019), se usa el USD publicado.
+INICIO_CEPO_2019 = "2019-09"
+
+
+def _serie_escribanos_usd_mep(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+    usd_oficial = leer_serie(con, "escribanos_caba_monto_medio_usd_oficial", desde, hasta)
+    if not usd_oficial:
+        return []
+    dolar = dict(leer_serie(con, "escribanos_caba_dolar_oficial", desde, hasta))
+    mep = _mep_promedio_mensual(con, usd_oficial[0][0], usd_oficial[-1][0])
+    out = []
+    for f, usd in usd_oficial:
+        if mep.get(f[:7]) and dolar.get(f):
+            out.append((f, usd * dolar[f] / mep[f[:7]]))
+        elif f[:7] < INICIO_CEPO_2019:
+            out.append((f, usd))
+    return out
+
+
 # Indicadores sin fila en macro_historico: su serie se calcula al vuelo.
 DERIVADOS = {"ccl_mep_brecha_pct": _serie_brecha, "prima_riesgo_acciones": _serie_prima_riesgo,
-             "merval_usd_ccl": _serie_merval_usd}
+             "merval_usd_ccl": _serie_merval_usd,
+             "msci_merval_usd_ccl": lambda con, desde=None, hasta=None: _serie_merval_usd(con, desde, hasta,
+                                                                                     "msci_merval"),
+             "compras_bcra_20r": _serie_compras_20r,
+             "reservas_netas_bcra": _serie_reservas_netas,
+             "vencimientos_me_reservas_netas_pct": _serie_venc_reservas_netas,
+             # v2.59: Zonaprop, Cordoba (principal) y CABA (referencia)
+             "zpindex_cordoba_alquiler_usd_m2": _serie_alquiler_usd_m2("cordoba"),
+             "zpindex_caba_alquiler_usd_m2": _serie_alquiler_usd_m2("caba"),
+             "zpindex_cordoba_rentabilidad_pct": _serie_rentabilidad_zpindex("cordoba"),
+             "zpindex_caba_rentabilidad_pct": _serie_rentabilidad_zpindex("caba"),
+             # v2.60: Escribanos CABA en USD con el MEP
+             "escribanos_caba_monto_medio_usd": _serie_escribanos_usd_mep}
 
 
 def leer_serie(con, indicador_id: str, desde: str | None = None, hasta: str | None = None) -> list[tuple[str, float]]:
@@ -320,7 +565,7 @@ def leer_serie(con, indicador_id: str, desde: str | None = None, hasta: str | No
     ).fetchall()
 
 
-def upsert_serie(con, indicador_id: str, puntos) -> dict:
+def upsert_serie(con, indicador_id: str, puntos, origen: str | None = None) -> dict:
     """Carga idempotente de observaciones en `macro_historico`.
 
     - Solo indicadores del catalogo (activos o no) y nunca un DERIVADO.
@@ -332,10 +577,27 @@ def upsert_serie(con, indicador_id: str, puntos) -> dict:
     - INSERT ... ON CONFLICT DO UPDATE, nunca INSERT OR IGNORE (que
       silencia violaciones de CHECK, leccion documentada).
 
+    - `origen` (v2.52): el camino de carga (cargas_macro.ORIGENES). Si viene,
+      el intento queda en `indicadores_cargas`, en la misma transaccion,
+      aunque la fuente no haya devuelto ningun punto. Sin `origen` (tests,
+      scripts viejos) no se registra nada.
+
     No hace commit: el llamador maneja la transaccion."""
     if indicador_id in DERIVADOS:
         raise ValueError(f"{indicador_id!r} es derivado (se calcula al vuelo), no se guarda")
     validar_indicador(con, indicador_id, solo_activos=False)
+    if origen is not None:
+        import cargas_macro   # import tardio: cargas_macro importa este modulo
+        previa, esperada = cargas_macro.antes_de_cargar(con, indicador_id)
+        resumen = _upsert_serie(con, indicador_id, puntos)
+        cargas_macro.registrar(con, indicador_id, origen, ok=True, filas_nuevas=resumen["filas_nuevas"],
+                               filas_actualizadas=resumen["filas_actualizadas"], ultima_fecha_previa=previa,
+                               ultima_fecha_fuente=resumen["ultima_fecha"], esperada=esperada)
+        return resumen
+    return _upsert_serie(con, indicador_id, puntos)
+
+
+def _upsert_serie(con, indicador_id: str, puntos) -> dict:
 
     limpios: dict[str, float] = {}
     descartadas = 0
@@ -387,7 +649,8 @@ def upsert_serie(con, indicador_id: str, puntos) -> dict:
 
 # ---------------------------------------------------------------- anotaciones
 _COLS_ANOTACION = ("umbral_valor", "umbral_direccion", "objetivo_valor", "nota",
-                   "umbral_d3m_valor", "umbral_d3m_direccion", "actualizado")
+                   "umbral_d3m_valor", "umbral_d3m_direccion", "rojo_valor", "umbral_inclusivo",
+                   "rojo_d3m_valor", "actualizado")
 
 # Centinela de guardar_anotacion: "el umbral de velocidad no vino en el
 # pedido" (se conserva el guardado), distinto de None ("vino vacio" = borrar).
@@ -413,21 +676,39 @@ def _umbral_limpio(valor, direccion, campo: str, etiqueta: str) -> tuple[float |
     return valor, direccion
 
 
+def _rojo_limpio(rojo_valor, umbral_valor, umbral_direccion, etiqueta: str = "umbral de nivel") -> float | None:
+    """Rojo (v2.56 nivel, v2.57 velocidad): solo con su umbral y estrictamente
+    mas alla de el, en la misma direccion (umbral > 650 -> rojo > 650)."""
+    rojo = float_limpio(rojo_valor) if rojo_valor not in (None, "") else None
+    if rojo is None:
+        return None
+    if umbral_valor is None:
+        raise ValueError(f"el rojo necesita un {etiqueta} (el rojo es el segundo escalon del umbral)")
+    if not cumple(umbral_direccion, rojo, umbral_valor):
+        op = ">" if umbral_direccion == "mayor_que" else "<"
+        raise ValueError(f"el rojo tiene que estar mas alla del umbral: {etiqueta} {op} {umbral_valor:g}, "
+                         f"rojo {op} {umbral_valor:g} (vino {rojo:g})")
+    return rojo
+
+
 def guardar_anotacion(con, indicador_id: str, *, umbral_valor=None, umbral_direccion=None,
                       objetivo_valor=None, nota=None,
-                      umbral_d3m_valor=NO_ENVIADO, umbral_d3m_direccion=NO_ENVIADO) -> dict | None:
+                      umbral_d3m_valor=NO_ENVIADO, umbral_d3m_direccion=NO_ENVIADO,
+                      rojo_valor=NO_ENVIADO, umbral_inclusivo=NO_ENVIADO,
+                      rojo_d3m_valor=NO_ENVIADO) -> dict | None:
     """Guarda (UPSERT) lo que el usuario escribe sobre un indicador. Todo vacio
     = borra la anotacion. Cada umbral (nivel y velocidad) va con valor y
     direccion juntos. Si el umbral de velocidad no viene (NO_ENVIADO en los
     dos campos, ej. una pantalla vieja), se conserva el guardado; para
-    borrarlo se mandan los dos en None. No hace commit."""
+    borrarlo se mandan los dos en None. El rojo (v2.56) igual: NO_ENVIADO
+    conserva el guardado, None lo borra. No hace commit."""
     validar_indicador(con, indicador_id)
     umbral_valor, umbral_direccion = _umbral_limpio(umbral_valor, umbral_direccion, "umbral", "umbral")
     objetivo_valor = float_limpio(objetivo_valor) if objetivo_valor not in (None, "") else None
     nota = (nota or "").strip() or None
 
+    previa = anotaciones(con).get(indicador_id) or {}
     if umbral_d3m_valor is NO_ENVIADO and umbral_d3m_direccion is NO_ENVIADO:
-        previa = anotaciones(con).get(indicador_id) or {}
         umbral_d3m_valor = previa.get("umbral_d3m_valor")
         umbral_d3m_direccion = previa.get("umbral_d3m_direccion")
     else:
@@ -435,6 +716,20 @@ def guardar_anotacion(con, indicador_id: str, *, umbral_valor=None, umbral_direc
         umbral_d3m_direccion = None if umbral_d3m_direccion is NO_ENVIADO else umbral_d3m_direccion
     umbral_d3m_valor, umbral_d3m_direccion = _umbral_limpio(
         umbral_d3m_valor, umbral_d3m_direccion, "umbral_d3m", "umbral de velocidad")
+    if rojo_valor is NO_ENVIADO:
+        rojo_valor = previa.get("rojo_valor")
+        # Pantalla vieja que borra el umbral: el rojo guardado no puede quedar solo.
+        if umbral_valor is None:
+            rojo_valor = None
+    rojo_valor = _rojo_limpio(rojo_valor, umbral_valor, umbral_direccion)
+    # Comparacion inclusiva (v2.56): igual que el rojo, NO_ENVIADO conserva; sin umbral no aplica.
+    if umbral_inclusivo is NO_ENVIADO:
+        umbral_inclusivo = previa.get("umbral_inclusivo") or 0
+    umbral_inclusivo = 1 if (umbral_inclusivo and umbral_valor is not None) else 0
+    # Rojo de velocidad (v2.57): mismas reglas que el de nivel, contra el umbral de velocidad.
+    if rojo_d3m_valor is NO_ENVIADO:
+        rojo_d3m_valor = previa.get("rojo_d3m_valor") if umbral_d3m_valor is not None else None
+    rojo_d3m_valor = _rojo_limpio(rojo_d3m_valor, umbral_d3m_valor, umbral_d3m_direccion, "umbral de velocidad")
 
     if umbral_valor is None and objetivo_valor is None and nota is None and umbral_d3m_valor is None:
         con.execute("DELETE FROM indicadores_anotaciones WHERE indicador_id = ?;", (indicador_id,))
@@ -444,8 +739,8 @@ def guardar_anotacion(con, indicador_id: str, *, umbral_valor=None, umbral_direc
         """
         INSERT INTO indicadores_anotaciones
             (indicador_id, umbral_valor, umbral_direccion, objetivo_valor, nota,
-             umbral_d3m_valor, umbral_d3m_direccion, actualizado)
-        VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             umbral_d3m_valor, umbral_d3m_direccion, rojo_valor, umbral_inclusivo, rojo_d3m_valor, actualizado)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         ON CONFLICT (indicador_id) DO UPDATE SET
             umbral_valor = excluded.umbral_valor,
             umbral_direccion = excluded.umbral_direccion,
@@ -453,24 +748,32 @@ def guardar_anotacion(con, indicador_id: str, *, umbral_valor=None, umbral_direc
             nota = excluded.nota,
             umbral_d3m_valor = excluded.umbral_d3m_valor,
             umbral_d3m_direccion = excluded.umbral_d3m_direccion,
+            rojo_valor = excluded.rojo_valor,
+            umbral_inclusivo = excluded.umbral_inclusivo,
+            rojo_d3m_valor = excluded.rojo_d3m_valor,
             actualizado = CURRENT_TIMESTAMP;
         """,
         (indicador_id, umbral_valor, umbral_direccion, objetivo_valor, nota,
-         umbral_d3m_valor, umbral_d3m_direccion),
+         umbral_d3m_valor, umbral_d3m_direccion, rojo_valor, umbral_inclusivo, rojo_d3m_valor),
     )
     return anotaciones(con).get(indicador_id)
 
 
-def cumple(operador: str, valor_actual: float, valor_umbral: float) -> bool:
+def cumple(operador: str, valor_actual: float, valor_umbral: float, inclusivo: bool = False) -> bool:
     """Misma regla para los umbrales de tesis (alertas_umbrales.py) y los
-    de la tarjeta del indicador: estricto, igual al umbral no cruza."""
+    de la tarjeta del indicador: estricto, igual al umbral no cruza. Con
+    `inclusivo` (v2.56, solo el umbral de nivel y el rojo de la tarjeta), igual
+    cruza (>= / <=): datos de un decimal, donde el valor exacto es frecuente."""
+    if inclusivo:
+        return valor_actual >= valor_umbral if operador == "mayor_que" else valor_actual <= valor_umbral
     return valor_actual > valor_umbral if operador == "mayor_que" else valor_actual < valor_umbral
 
 
 def umbral_cruzado(valor: float | None, anotacion: dict | None) -> bool:
     if valor is None or not anotacion or anotacion.get("umbral_valor") is None:
         return False
-    return cumple(anotacion["umbral_direccion"], valor, anotacion["umbral_valor"])
+    return cumple(anotacion["umbral_direccion"], valor, anotacion["umbral_valor"],
+                  bool(anotacion.get("umbral_inclusivo")))
 
 
 def umbral_d3m_cruzado(delta_3m: float | None, anotacion: dict | None) -> bool:
@@ -492,24 +795,58 @@ SEMAFOROS = (("productividad", "Productividad"), ("ciclo_corto", "Ciclo corto"),
 _GRAVEDAD = {"rojo": 3, "amarillo": 2, "verde": 1}
 
 
-def color_indicador(valor: float | None, anotacion: dict | None) -> str:
-    """Color de un indicador segun lo que escribio el usuario (regla acordada el
-    2026-09-30, Tanda 4 de la Epica 21):
-      - sin umbral (o sin dato)   -> 'gris' (no cuenta para el semaforo)
-      - umbral cruzado            -> 'rojo'
-      - sin objetivo              -> 'verde'
-      - del lado bueno del objetivo -> 'verde'; entre objetivo y umbral -> 'amarillo'.
-    El "lado bueno" lo define la direccion del umbral: umbral 'mayor_que'
-    (malo cuando sube) -> bueno es <= objetivo; 'menor_que' -> >= objetivo."""
-    if valor is None or not anotacion or anotacion.get("umbral_valor") is None:
-        return "gris"
-    if umbral_cruzado(valor, anotacion):
+def _color_escalones(valor, direccion, umbral, rojo, inclusivo: bool) -> str:
+    """Un eje (nivel o velocidad): pasado el rojo -> rojo; pasado el umbral -> amarillo; si no, verde."""
+    if rojo is not None and cumple(direccion, valor, rojo, inclusivo):
         return "rojo"
-    objetivo = anotacion.get("objetivo_valor")
-    if objetivo is None:
-        return "verde"
-    bueno = valor <= objetivo if anotacion["umbral_direccion"] == "mayor_que" else valor >= objetivo
-    return "verde" if bueno else "amarillo"
+    if cumple(direccion, valor, umbral, inclusivo):
+        return "amarillo"
+    return "verde"
+
+
+def objetivo_cumplido(valor: float | None, anotacion: dict | None) -> bool:
+    """El objetivo se cumple del lado bueno, inclusive. El lado bueno lo da la
+    direccion del umbral de nivel (o la de velocidad si no hay de nivel):
+    'mayor_que' (malo cuando sube) -> bueno es <= objetivo. Sin direccion, no se sabe."""
+    if valor is None or not anotacion or anotacion.get("objetivo_valor") is None:
+        return False
+    direccion = anotacion.get("umbral_direccion") or anotacion.get("umbral_d3m_direccion")
+    if direccion is None:
+        return False
+    objetivo = anotacion["objetivo_valor"]
+    return valor <= objetivo if direccion == "mayor_que" else valor >= objetivo
+
+
+def estado_indicador(valor: float | None, delta_3m: float | None, anotacion: dict | None,
+                     dato_vencido: bool = False) -> dict:
+    """LA regla de color de un indicador (ticket del 10-11, convencion del
+    proceso macro: umbral = amarillo, rojo = rojo; ADR-034). Decide el punto del
+    semaforo, el ultimo punto y las zonas del grafico, la maquina economica y el
+    estado que acompana a /api/umbrales-cruzados. En orden:
+      1. dato vencido                                 -> gris
+      2. sin umbral de nivel ni de velocidad (contexto), o sin dato -> gris
+      3. nivel: pasado `rojo_valor` -> rojo; pasado `umbral_valor` -> amarillo;
+         si no, verde (direccion y `umbral_inclusivo`)
+      4. velocidad (Δ3m, estricto): pasado `rojo_d3m_valor` -> rojo; pasado
+         `umbral_d3m_valor` -> amarillo; si no (o sin Δ3m), verde
+      5. color = el peor de los ejes que tienen umbral
+      6. el objetivo NO cambia el color: `objetivo_cumplido` es una marca aparte.
+    Devuelve {color, color_nivel, color_velocidad, objetivo_cumplido}; un eje sin
+    umbral sale None."""
+    a = anotacion or {}
+    out = {"color": "gris", "color_nivel": None, "color_velocidad": None,
+           "objetivo_cumplido": objetivo_cumplido(valor, anotacion)}
+    if valor is not None and a.get("umbral_valor") is not None:
+        out["color_nivel"] = _color_escalones(valor, a["umbral_direccion"], a["umbral_valor"], a.get("rojo_valor"),
+                                              bool(a.get("umbral_inclusivo")))
+    if valor is not None and a.get("umbral_d3m_valor") is not None:
+        # Sin Δ3m (historia corta) no cruza. Redondeo a 6 decimales: ver umbral_d3m_cruzado.
+        out["color_velocidad"] = "verde" if delta_3m is None else _color_escalones(
+            round(delta_3m, 6), a["umbral_d3m_direccion"], a["umbral_d3m_valor"], a.get("rojo_d3m_valor"), False)
+    ejes = [c for c in (out["color_nivel"], out["color_velocidad"]) if c]
+    if ejes and not dato_vencido:
+        out["color"] = max(ejes, key=lambda c: _GRAVEDAD[c])
+    return out
 
 
 def ultima_tesis_cartera(con) -> dict | None:
@@ -519,12 +856,14 @@ def ultima_tesis_cartera(con) -> dict | None:
     return {"id": fila[0], "fecha": fila[1], "tesis": fila[2]} if fila else None
 
 
-def maquina_economica(con, indicadores: list[dict] | None = None) -> dict:
+def maquina_economica(con, indicadores: list[dict] | None = None, hoy: date | None = None) -> dict:
     """Los 4 semaforos del panel: color = el PEOR de sus indicadores con
     color (los grises no cuentan; si todos son grises, gris), con el
     indicador que lo define, la ultima fase escrita por el usuario y el link a
-    la tesis vigente mas reciente de la bitacora de la cartera."""
-    indicadores = indicadores if indicadores is not None else listar_indicadores(con)
+    la tesis vigente mas reciente de la bitacora de la cartera. Un indicador
+    con el dato vencido (v2.51) tampoco cuenta: desde la v2.57 su color ya es
+    gris (estado_indicador), y el filtro por `dato_vencido` queda de resguardo."""
+    indicadores = indicadores if indicadores is not None else listar_indicadores(con, hoy=hoy)
     fases = {s: f for s, f in (
         (r[0], {"fecha": r[1], "fase": r[2]}) for r in con.execute(
             """
@@ -536,9 +875,10 @@ def maquina_economica(con, indicadores: list[dict] | None = None) -> dict:
     semaforos = []
     for sid, nombre in SEMAFOROS:
         miembros = [{"id": i["id"], "nombre": i["nombre"], "color": i["color"], "valor": i["valor"],
-                     "fecha": i["fecha"], "unidad": i["unidad"], "decimales": i["decimales"]}
+                     "fecha": i["fecha"], "unidad": i["unidad"], "decimales": i["decimales"],
+                     "dato_vencido": i.get("dato_vencido", False), "dias_sin_dato": i.get("dias_sin_dato")}
                     for i in indicadores if i.get("semaforo") == sid]
-        con_color = [m for m in miembros if m["color"] != "gris"]
+        con_color = [m for m in miembros if m["color"] != "gris" and not m["dato_vencido"]]
         define = max(con_color, key=lambda m: _GRAVEDAD[m["color"]]) if con_color else None
         semaforos.append({
             "id": sid, "nombre": nombre, "color": define["color"] if define else "gris",
@@ -609,44 +949,163 @@ def _detalle_extra(con, ind: dict, serie, benchmarks: dict) -> dict | None:
         if not ultimas:
             return None
         return {"acumulado_20_ruedas": sum(ultimas), "desde": serie[-len(ultimas)][0]}
+    if ind["id"] == "compras_bcra_20r" and serie:
+        # La ventana del ultimo punto: cuantas ruedas con dato, cuales en 0, cuales sin publicar.
+        filas = _acumulado_compras(con, desde=serie[-1][0])
+        if filas:
+            u = filas[-1]
+            return {k: u[k] for k in ("desde", "ruedas", "con_dato", "faltantes", "ceros")}
+        return None
     clave = ind.get("clave_benchmark")
     if clave and clave in benchmarks and benchmarks[clave]:
         return json.loads(benchmarks[clave])
     return None
 
 
+# Aviso fijo en la tarjeta (2026-11-06): el MSCI Merval reemplazo al S&P Merval y no se empalman.
+NOTA_INDICADOR = {i: "índice nuevo desde 19-10-2026, sin comparación con el S&P Merval"
+                  for i in ("msci_merval", "msci_merval_usd_ccl")}
+# Metodologia de las reservas netas (v2.56), a la vista en la tarjeta.
+NOTA_RESERVAS_NETAS = ("metodología: brutas − encajes de depósitos en USD (BCRA 1243). NO resta el swap con "
+                       "China (el BCRA no publica una serie), los pases (la serie 76 del BCRA no los registra "
+                       "desde 2016) ni otros pasivos de corto plazo: SOBREESTIMA las netas")
+NOTA_INDICADOR["reservas_netas_bcra"] = NOTA_RESERVAS_NETAS
+NOTA_INDICADOR["vencimientos_me_reservas_netas_pct"] = ("contra las reservas netas de encajes, sin restar swap ni "
+                                                        "pases: el cociente real es mayor")
+# Zonaprop (v2.59): de donde sale cada serie, a la vista en la tarjeta.
+_ZP_HISTORIA = ("historia desde informes archivados (Internet Archive) y vivos; las ediciones con las cifras en "
+                "imagen no se leen por OCR")
+NOTA_INDICADOR["zpindex_cordoba_venta_usd_m2"] = (
+    "precio PUBLICADO (oferta), Córdoba capital. Zonaprop publica Córdoba en forma irregular: hay huecos y el "
+    f"Δ3m/Δ12m usa la edición anterior más cercana. {_ZP_HISTORIA}; 2023-04, 2023-07, 2023-10 y 2024-08 "
+    "cargados a mano (imagen), verificados")
+NOTA_INDICADOR["zpindex_caba_venta_usd_m2"] = f"precio PUBLICADO (oferta), referencia. {_ZP_HISTORIA}"
+for _r in ("cordoba", "caba"):
+    NOTA_INDICADOR[f"zpindex_{_r}_alquiler_ars_mes"] = (
+        "alquiler PUBLICADO de la unidad media (2 ambientes / 1 dormitorio, 50 m²), en pesos por mes")
+    NOTA_INDICADOR[f"zpindex_{_r}_alquiler_usd_m2"] = (
+        "alquiler publicado en pesos / MEP promedio del mes / 50 m² (unidad media del informe)")
+NOTA_INDICADOR["zpindex_cordoba_rentabilidad_pct"] = (
+    "bruta = alquiler × 12 / venta, con el MEP promedio del mes. NO es la que publica Zonaprop: en 2022-2024 "
+    "la publicada usaba el dólar oficial y queda hasta 3,3 pp arriba (2023-10: 6,0% publicada, 2,7% con MEP). "
+    "Publicada: 2,49% 2020-12, "
+    "3,98% 2022-05, 5,42% 2023-04, 5,68% 2023-07, 6,0% 2023-10, 5,31% 2024-08, 7,53% 2025-02 y 2025-05, "
+    "6,74% 2025-11, 7,80% 2026-03")
+NOTA_INDICADOR["zpindex_caba_rentabilidad_pct"] = (
+    "bruta = alquiler × 12 / venta, con el MEP promedio del mes. NO es la que publica Zonaprop: en 2022-2024 "
+    "la publicada usaba el dólar oficial y queda hasta 1,6 pp arriba (2024-01: 5,43% publicada, 3,84% "
+    "con MEP); desde 2025 la diferencia es menor a 0,3 pp")
+# Cierres en CABA (v2.60): que mide cada serie, a la vista en la tarjeta.
+NOTA_INDICADOR["escribanos_caba_monto_medio_usd"] = (
+    "monto medio POR ESCRITURA de compraventa (no por m²: le afecta qué se vende cada mes), con el MEP promedio "
+    "del mes. El Colegio lo publica con el dólar oficial, que en el cepo lo sobreestima (el publicado queda "
+    "guardado aparte, sin tarjeta); hasta 2018-09 (sin cepo y sin MEP en la base) se usa el publicado")
+NOTA_INDICADOR["escribanos_caba_escrituras"] = "cantidad de escrituras de compraventa por mes, Ciudad de Buenos Aires"
+NOTA_INDICADOR["ucema_caba_cierre_usd_m2"] = (
+    "precio de CIERRE promedio de departamentos en CABA (operaciones de la red RE/MAX, metodología UCEMA); "
+    "abril 2020 sin dato en la fuente")
+NOTA_INDICADOR["ucema_caba_descuento_pct"] = (
+    "precio de venta vs. precio publicado en las mismas operaciones: el descuento de negociación (negativo)")
+
+
+# Cordoba (pedido del usuario, 2026-11-19): la tarjeta dice de cuando es el ultimo
+# dato (sale de la serie: se actualiza solo con una edicion nueva). El dato
+# vencido sigue en gris; max_dias_sin_dato no se extiende.
+NOTA_PUBLICACION_IRREGULAR = {f"zpindex_cordoba_{s}" for s in
+                              ("venta_usd_m2", "alquiler_ars_mes", "alquiler_usd_m2", "rentabilidad_pct")}
+_MESES_CORTOS = ("ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic")
+
+
 def _nota_ventana(indicador_id: str, fecha: str | None) -> str | None:
+    if indicador_id in NOTA_PUBLICACION_IRREGULAR and fecha:
+        d = date.fromisoformat(fecha[:10])
+        aviso = f"Publicación irregular de Zonaprop; último dato {_MESES_CORTOS[d.month - 1]}-{d.year}."
+        return f"{aviso} {NOTA_INDICADOR[indicador_id]}" if indicador_id in NOTA_INDICADOR else aviso
+    if indicador_id in NOTA_INDICADOR:
+        return NOTA_INDICADOR[indicador_id]
     if indicador_id not in NOTA_VENTANA_2020 or not fecha:
         return None
     inicio = restar_meses(date.fromisoformat(fecha), VENTANA_PERCENTIL_MESES)
     return "la ventana de 10 años incluye 2020" if inicio <= date(2020, 12, 31) else None
 
 
-def listar_indicadores(con) -> list[dict]:
+def listar_indicadores(con, hoy: date | None = None) -> list[dict]:
     """Todo lo que muestra la tarjeta de cada indicador activo: catalogo +
     valor/fecha/deltas/percentil + anotacion + umbrales cruzados (nivel,
-    velocidad y el OR de los dos)."""
+    velocidad y el OR de los dos) + antiguedad del dato (v2.51).
+
+    Dato vencido: los tres umbrales salen en None ("no se sabe": un dato
+    viejo ni dispara ni apaga una alerta) y lo que diria el dato viejo queda
+    en `umbral_cruzado_dato_vencido`. Valores, deltas, percentil y `color`
+    no cambian."""
+    hoy = hoy or configuracion.hoy()
     anot = anotaciones(con)
     benchmarks = dict(con.execute("SELECT clave, detalle_json FROM benchmarks_macro;").fetchall())
     out = []
     for ind in catalogo(con):
         serie = leer_serie(con, ind["id"])
         metricas = calcular_metricas(serie, ind["tipo_delta"], ind["frecuencia"])
+        venc = vencimiento(metricas["fecha"], ind["frecuencia"], ind["max_dias_sin_dato"], hoy)
         a = anot.get(ind["id"])
         nivel = umbral_cruzado(metricas["valor"], a)
         velocidad = umbral_d3m_cruzado(metricas["delta_3m"], a)
+        con_dato_vencido = None
+        if venc["dato_vencido"]:
+            con_dato_vencido, nivel, velocidad = nivel or velocidad, None, None
         out.append({
             **ind,
             **metricas,
+            **venc,          # pisa el max_dias_sin_dato crudo del catalogo con el efectivo
             "anotacion": a,
             "umbral_nivel_cruzado": nivel,
             "umbral_d3m_cruzado": velocidad,
             # OR de los dos: lo que ya lo usaba (borde de alerta) sigue igual.
-            "umbral_cruzado": nivel or velocidad,
-            # El color del semaforo sigue saliendo SOLO del nivel (decision del
-            # usuario 2026-10-02; si se integra la velocidad, se decide aparte).
-            "color": color_indicador(metricas["valor"], a),
+            "umbral_cruzado": None if venc["dato_vencido"] else (nivel or velocidad),
+            "umbral_cruzado_dato_vencido": con_dato_vencido,
+            # LA regla de color (v2.57): color, color_nivel, color_velocidad, objetivo_cumplido.
+            # La usan el semaforo, el grafico y la maquina economica.
+            **estado_indicador(metricas["valor"], metricas["delta_3m"], a, venc["dato_vencido"]),
             "detalle": _detalle_extra(con, ind, serie, benchmarks),
             "nota_ventana": _nota_ventana(ind["id"], metricas["fecha"]),
         })
     return out
+
+
+def estados_de(con, ids, hoy: date | None = None) -> dict[str, dict]:
+    """El estado de la TARJETA (estado_indicador) de los indicadores pedidos,
+    sin armar el listado completo. Lo usa /api/umbrales-cruzados para devolver
+    el mismo color que las tarjetas. Un id fuera del catalogo no aparece."""
+    hoy = hoy or configuracion.hoy()
+    anot = anotaciones(con)
+    out = {}
+    for ind_id in dict.fromkeys(ids):
+        ind = indicador(con, ind_id)
+        if ind is None:
+            continue
+        m = calcular_metricas(leer_serie(con, ind_id), ind["tipo_delta"], ind["frecuencia"])
+        venc = vencimiento(m["fecha"], ind["frecuencia"], ind["max_dias_sin_dato"], hoy)
+        out[ind_id] = estado_indicador(m["valor"], m["delta_3m"], anot.get(ind_id), venc["dato_vencido"])
+    return out
+
+
+def vencimientos(con, hoy: date | None = None, actuales: dict | None = None) -> dict[str, dict]:
+    """Antiguedad del ultimo dato de CADA indicador del catalogo (activos o
+    no: una tesis puede tener un umbral sobre uno dado de baja), sin calcular
+    deltas ni percentiles. La usan alertas_umbrales.py y vencidos()."""
+    hoy = hoy or configuracion.hoy()
+    actuales = actuales if actuales is not None else valores_actuales(con)
+    out = {}
+    for ind in catalogo(con, solo_activos=False):
+        fecha = (actuales.get(ind["id"]) or {}).get("fecha")
+        out[ind["id"]] = {**vencimiento(fecha, ind["frecuencia"], ind["max_dias_sin_dato"], hoy), "fecha": fecha}
+    return out
+
+
+def vencidos(con, hoy: date | None = None) -> list[dict]:
+    """Indicadores ACTIVOS con el dato vencido, el mas atrasado primero
+    (GET /api/indicadores-vencidos, para el comite semanal)."""
+    venc = vencimientos(con, hoy)
+    filas = [{"id": i["id"], "nombre": i["nombre"], "seccion": i["seccion"], "frecuencia": i["frecuencia"],
+              "fuente": i["fuente"], **venc[i["id"]]}
+             for i in catalogo(con) if venc[i["id"]]["dato_vencido"]]
+    return sorted(filas, key=lambda f: (-f["dias_sin_dato"], f["id"]))

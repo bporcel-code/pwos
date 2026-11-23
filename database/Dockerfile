@@ -37,6 +37,7 @@
 #   $env:FRED_API_KEY = & "<repo>\venv\Scripts\python.exe" -c "import keyring; print(keyring.get_password('pwos', 'fred_api_key'))"
 #   docker run -d --name pwos-api --restart unless-stopped -p 8000:8000 `
 #     -e FRED_API_KEY `
+#     -e TZ=America/Argentina/Cordoba `
 #     -v "<repo>\database\descargas:/app/descargas" `
 #     -v "<carpeta de la base>\pwos.db:/app/pwos.db" `
 #     -v "<carpeta de la base>\backups:/app/backups" `
@@ -49,6 +50,14 @@
 # variables de entorno -- clave gratuita, de solo lectura y de datos
 # publicos, no justifica Docker secrets. Si falta, los indicadores de FRED
 # devuelven "falta FRED_API_KEY" y el resto se carga igual.
+#
+# TZ (2026-11-22): sin `-e TZ` el contenedor corre en UTC y, desde las 21 h
+# de Argentina, `date.today()` ya es el dia siguiente (fechas de snapshot,
+# "hoy" de los endpoints, dias sin dato). La imagen trae la base de zonas
+# horarias (tzdata de Debian). Lo que ya usa una zona explicita
+# (precios_vivo, importador_precios, el historico de bonos, puesta_al_dia,
+# patrimonio_diario, cargas_macro en UTC) no cambia. CURRENT_TIMESTAMP de
+# SQLite sigue en UTC.
 
 FROM python:3.14-slim
 

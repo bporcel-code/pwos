@@ -1161,7 +1161,9 @@ TABLES = [
             orden           INTEGER NOT NULL,
             clave_benchmark TEXT UNIQUE,
             decimales       INTEGER NOT NULL DEFAULT 2 CHECK (decimales BETWEEN 0 AND 4),
-            semaforo        TEXT
+            semaforo        TEXT,
+            max_dias_sin_dato INTEGER CHECK (max_dias_sin_dato IS NULL OR max_dias_sin_dato > 0),
+            grafico         TEXT
         );
         """,
         "v2.39 (2026-09-29, Epica 21): una fila por indicador macro. Fuente UNICA de la lista de "
@@ -1171,7 +1173,13 @@ TABLES = [
         "vive en migrar_v239_indicadores_macro.py (este script no siembra datos). v2.41 (2026-09-30, Tanda 3): "
         "`frecuencia` admite semanal y anual (migrar_v241_indicadores_tanda3.py, reconstruccion). v2.43 "
         "(Tanda 4): + `semaforo` (productividad/ciclo_corto/ciclo_largo/valuacion, validado en Python; "
-        "NULL = fuera del panel Maquina economica).",
+        "NULL = fuera del panel Maquina economica). v2.51 (2026-11-06): + `max_dias_sin_dato` (antiguedad maxima "
+        "esperada del ultimo dato, en dias corridos desde el fin de su periodo; NULL = default de la frecuencia, "
+        "indicadores_macro.MAX_DIAS_SIN_DATO). Pasado ese maximo el dato esta vencido y sus umbrales no se "
+        "evaluan (migrar_v251_dato_vencido.py). v2.56 (2026-11-10): + `grafico` (NULL = linea con zonas; "
+        "'barras_positivo' / 'barras_negativo' = flujo con signo en barras, con el lado favorable en verde; "
+        "validado en Python, indicadores_macro.GRAFICOS; migrar_v256_bloque7_graficos.py). v2.58 (2026-11-11): "
+        "brent max_dias_sin_dato = 14 (FRED lo publica ~1 vez por semana; migrar_v258_brent_vencimiento.py).",
     ),
     (
         "indicadores_anotaciones",
@@ -1186,6 +1194,9 @@ TABLES = [
             umbral_d3m_valor     REAL,
             umbral_d3m_direccion TEXT CHECK (umbral_d3m_direccion IN ('mayor_que', 'menor_que'))
                                       CHECK ((umbral_d3m_valor IS NULL) = (umbral_d3m_direccion IS NULL)),
+            rojo_valor          REAL,
+            umbral_inclusivo    INTEGER NOT NULL DEFAULT 0 CHECK (umbral_inclusivo IN (0, 1)),
+            rojo_d3m_valor      REAL,
             CHECK ((umbral_valor IS NULL) = (umbral_direccion IS NULL))
         );
         """,
@@ -1193,7 +1204,14 @@ TABLES = [
         "umbral (dispara el badge de cruce), objetivo (solo referencia, no alerta) y nota. Los umbrales de "
         "las tesis siguen en tesis_umbrales. CRUD en indicadores_macro.guardar_anotacion. v2.44 (2026-10-02, "
         "migrar_v244_umbral_velocidad.py): + umbral de velocidad `umbral_d3m_valor`/`umbral_d3m_direccion`, "
-        "opcional, contra el delta a 3 meses en la unidad del `tipo_delta` (no cambia el color del semaforo).",
+        "opcional, contra el delta a 3 meses en la unidad del `tipo_delta` (no cambia el color del semaforo). "
+        "v2.56 (2026-11-10, migrar_v256_bloque7_graficos.py): + `rojo_valor`, segundo escalon del umbral de "
+        "nivel en la misma direccion (zona roja del grafico); solo con umbral y mas alla de el (validado en "
+        "Python, indicadores_macro.guardar_anotacion). + `umbral_inclusivo` (0/1): el umbral de nivel y el rojo "
+        "comparan con >= / <= (datos de un decimal, ej. Sahm e inflacion mensual). v2.57 (2026-11-10, "
+        "migrar_v257_rojo_velocidad.py): + `rojo_d3m_valor`, segundo escalon del umbral de velocidad (misma "
+        "direccion y unidad que el Δ3m). El color sale de indicadores_macro.estado_indicador: umbral = amarillo, "
+        "rojo = rojo, el peor entre nivel y velocidad; el objetivo es una marca aparte.",
     ),
     (
         "maquina_fases",
@@ -1260,6 +1278,178 @@ TABLES = [
         "sin tocar el costo (no es una venta: ganancia realizada 0, sin flujo de efectivo). Alta con "
         "cargar_evento_corporativo.py (valida la tenencia previa).",
     ),
+    (
+        "indicadores_cargas",
+        """
+        CREATE TABLE indicadores_cargas (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            indicador_id        TEXT NOT NULL REFERENCES indicadores_catalogo (id),
+            intento_en          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            origen              TEXT NOT NULL CHECK (origen IN ('macro', 'benchmarks', 'economia_real', 'zpindex',
+                                                                'puesta_al_dia', 'backfill', 'manual', 'inmobiliario',
+                                                                'clases_activo')),
+            ok                  INTEGER NOT NULL CHECK (ok IN (0, 1)),
+            error               TEXT,
+            filas_nuevas        INTEGER NOT NULL DEFAULT 0,
+            filas_actualizadas  INTEGER NOT NULL DEFAULT 0,
+            ultima_fecha_previa DATE,
+            ultima_fecha_fuente DATE,
+            periodo_nuevo       INTEGER NOT NULL DEFAULT 0 CHECK (periodo_nuevo IN (0, 1)),
+            proxima_esperada    DATE,
+            proxima_tipo        TEXT CHECK (proxima_tipo IS NULL OR proxima_tipo IN ('calendario', 'estimada'))
+        );
+        """,
+        "v2.52 (2026-11-06): log de cargas de los indicadores macro, una fila por intento y por indicador. "
+        "La escribe cada cargador (`origen` = el camino de carga) via cargas_macro.registrar / "
+        "indicadores_macro.upsert_serie(origen=...); si la corrida entera falla, la API o puesta_al_dia "
+        "anotan el error. `intento_en` en UTC. Guarda la proxima publicacion esperada antes del intento y "
+        "si trajo un periodo nuevo (para comparar estimada vs. real). Retencion 90 dias salvo periodo_nuevo=1. "
+        "v2.60 (2026-11-20, migrar_v260_cierres_inmobiliarios.py): + origen 'inmobiliario' "
+        "(cargar_inmobiliario_cierre.py: Escribanos CABA y UCEMA M2 Real). "
+        "v2.61 (2026-11-21, migrar_v261_series_clases_activo.py): + origen 'clases_activo' "
+        "(cargar_series_clases_activo.py: insumos de las series mensuales por clase de activo).",
+    ),
+    (
+        "calendario_publicaciones",
+        """
+        CREATE TABLE calendario_publicaciones (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            indicador_id      TEXT NOT NULL REFERENCES indicadores_catalogo (id),
+            fecha_esperada    DATE NOT NULL,
+            periodo           TEXT,
+            fuente_calendario TEXT NOT NULL,
+            cargado_en        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (indicador_id, fecha_esperada)
+        );
+        """,
+        "v2.52 (2026-11-06): fechas oficiales de publicacion por indicador (por ahora solo FRED, se cargan en "
+        "cada refresco de cargar_indicadores_macro.py; las futuras se reemplazan, las pasadas quedan). "
+        "`periodo` NULL cuando la fuente no lo dice (FRED publica por release).",
+    ),
+    (
+        "bitacora_cartera",
+        """
+        CREATE TABLE bitacora_cartera (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            fecha       DATE NOT NULL CHECK (fecha GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+            tipo        TEXT NOT NULL CHECK (tipo IN ('conclusion', 'decision', 'hipotesis', 'comite', 'regla')),
+            id_ref      TEXT,
+            titulo      TEXT NOT NULL CHECK (length(trim(titulo)) > 0),
+            resumen     TEXT NOT NULL CHECK (length(trim(resumen)) > 0),
+            estado      TEXT NOT NULL CHECK (estado IN ('vigente', 'en_observacion', 'rota', 'cerrada', 'reemplazada')),
+            nota_vault  TEXT,
+            corrige_id  INTEGER REFERENCES bitacora_cartera (id),
+            creado_en   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX idx_bitacora_cartera_fecha ON bitacora_cartera (fecha);
+        CREATE UNIQUE INDEX idx_bitacora_cartera_corrige ON bitacora_cartera (corrige_id) WHERE corrige_id IS NOT NULL;
+        CREATE TRIGGER bitacora_cartera_sin_update BEFORE UPDATE ON bitacora_cartera
+        BEGIN
+            SELECT RAISE(ABORT, 'bitacora_cartera solo crece: para corregir, cargar una fila nueva con corrige_id');
+        END;
+        CREATE TRIGGER bitacora_cartera_sin_delete BEFORE DELETE ON bitacora_cartera
+        BEGIN
+            SELECT RAISE(ABORT, 'bitacora_cartera solo crece: las filas no se borran');
+        END;
+        """,
+        "v2.62 (2026-11-21, migrar_v262_bitacora_cartera.py): linea de tiempo de la cartera (panel del "
+        "Dashboard). Una fila por conclusion, decision, cambio de hipotesis, comite o cambio del Marco; el "
+        "detalle esta en la nota del vault (`nota_vault`, ruta dentro del vault). SOLO CRECE: los triggers "
+        "rechazan UPDATE y DELETE; una correccion o cambio de estado es una fila nueva con `corrige_id` (una "
+        "sola correccion por fila: indice unico). Logica en bitacora_cartera.py.",
+    ),
+    (
+        "patrimonio_diario",
+        """
+        CREATE TABLE patrimonio_diario (
+            fecha                   DATE PRIMARY KEY
+                                    CHECK (fecha GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+            patrimonio_bruto_usd    REAL NOT NULL CHECK (patrimonio_bruto_usd > 0),
+            deudas_usd              REAL NOT NULL DEFAULT 0 CHECK (deudas_usd >= 0),
+            origen                  TEXT NOT NULL CHECK (origen IN ('snapshot', 'json')),
+            creado_en               TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        """,
+        "v2.63 (2026-11-21, migrar_v263_patrimonio_diario.py): serie diaria del patrimonio para las "
+        "variaciones del encabezado (diaria, mensual, anual; incluyen aportes y retiros, no son rendimiento). "
+        "Bruto = el del snapshot diario de cartera (al cierre); `deudas_usd` = saldo de `pasivos` ese dia; "
+        "neto = bruto - deudas. 'snapshot' = la escribe el job diario de n8n (POST /api/patrimonio-diario); "
+        "'json' = carga inicial desde los snapshots JSON (fecha = nombre del archivo). Un dia no se pisa. "
+        "Logica en patrimonio_diario.py.",
+    ),
+    (
+        "aranceles_broker",
+        """
+        CREATE TABLE aranceles_broker (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            entidad         TEXT NOT NULL,
+            concepto        TEXT NOT NULL CHECK (concepto IN ('comision', 'derecho_mercado')),
+            perfil          TEXT NOT NULL CHECK (perfil IN ('general', 'con_asesor', 'acordado', 'mercado')),
+            categoria       TEXT NOT NULL CHECK (categoria IN ('renta_variable', 'titulo_publico', 'on', 'letra')),
+            moneda          TEXT NOT NULL DEFAULT '*' CHECK (moneda IN ('*', 'ARS', 'USD')),
+            operacion       TEXT NOT NULL DEFAULT 'secundario' CHECK (operacion IN ('secundario', 'licitacion', 'mep')),
+            pct             REAL CHECK (pct >= 0),
+            pct_maximo      REAL CHECK (pct_maximo >= 0),
+            tna             REAL CHECK (tna >= 0),
+            minimo          REAL CHECK (minimo >= 0),
+            minimo_moneda   TEXT,
+            iva             INTEGER NOT NULL CHECK (iva IN (0, 1)),
+            vigente_desde   DATE NOT NULL CHECK (vigente_desde GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+            vigente_hasta   DATE CHECK (vigente_hasta IS NULL OR vigente_hasta >= vigente_desde),
+            fuente_tipo     TEXT NOT NULL CHECK (fuente_tipo IN ('oficial', 'archivo_terceros', 'boleto', 'observado')),
+            fuente_archivo  TEXT,
+            notas           TEXT,
+            creado_en       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CHECK (pct IS NOT NULL OR pct_maximo IS NOT NULL OR tna IS NOT NULL),
+            UNIQUE (entidad, concepto, perfil, categoria, moneda, operacion, vigente_desde)
+        );
+        """,
+        "v2.64 (2026-11-23, migrar_v264_aranceles_broker.py; `operacion` desde v2.66): tarifarios publicados de "
+        "cada broker (comision) y del mercado (derecho_mercado, entidad 'BYMA'), para la auditoria y la "
+        "comparacion de comisiones. `operacion`: 'secundario' (compra/venta en el mercado), 'licitacion' "
+        "(suscripcion primaria, otra tarifa) o 'mep' (pata en pesos de un dolar MEP a precio estimado: tarifa "
+        "propia en algunos tarifarios). "
+        "% sobre el monto bruto (0.6 = 0,6 %). perfil: 'general' = cuenta comitente sin asesor; 'con_asesor' "
+        "= tope publicado (`pct_maximo`) para cuentas con asesor/AP; 'acordado' = la tasa que el broker cobra "
+        "de hecho a esta cuenta (fuente 'observado' o un mail del asesor); 'mercado' = derechos de mercado. "
+        "`tna` = comision anual prorrateada por plazo (letras). `iva` = 1 si el concepto lleva IVA (0 = exento: "
+        "titulos publicos, ONs, letras). Vigencia acotada a lo que muestran las fuentes: un hueco entre dos "
+        "versiones queda sin fila ('sin tarifario de la fecha', no se rellena). `fuente_archivo` = la copia "
+        "fechada en privado/tarifarios/. Carga: cargar_aranceles_broker_*.py.",
+    ),
+    (
+        "costos_operacion",
+        """
+        CREATE TABLE costos_operacion (
+            operacion_id      INTEGER PRIMARY KEY REFERENCES operaciones_activos (id) ON DELETE CASCADE,
+            moneda            TEXT NOT NULL CHECK (moneda IN ('ARS', 'USD', 'USD_CCL')),
+            monto_bruto       REAL CHECK (monto_bruto >= 0),
+            costo_total       REAL NOT NULL CHECK (costo_total >= 0),
+            arancel           REAL CHECK (arancel >= 0),
+            iva               REAL CHECK (iva >= 0),
+            derechos_mercado  REAL CHECK (derechos_mercado >= 0),
+            derechos_moneda   TEXT CHECK (derechos_moneda IN ('ARS', 'USD', 'USD_CCL')),
+            otros             REAL CHECK (otros >= 0),
+            origen            TEXT NOT NULL CHECK (origen IN ('export', 'boleto', 'calculado', 'estimado', 'tarifa_asumida')),
+            operacion         TEXT NOT NULL DEFAULT 'secundario' CHECK (operacion IN ('secundario', 'licitacion', 'mep')),
+            fuente            TEXT,
+            notas             TEXT,
+            creado_en         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        """,
+        "v2.65 (2026-11-23, migrar_v265_costos_operacion.py): lo que costo cada compra/venta de "
+        "`operaciones_activos`, por concepto, para la auditoria contra `aranceles_broker`. `monto_bruto` = "
+        "cantidad x precio antes de costos (la base de los %). `arancel` e `iva` (sobre el arancel) en "
+        "`moneda`; `derechos_mercado` en `derechos_moneda` (hay brokers que cobran los derechos de una operacion en USD en "
+        "pesos, en otra fila del export, y que los informan con su IVA adentro); `costo_total` en `moneda` (con los derechos "
+        "convertidos al MEP del dia si van en otra moneda, anotado en `notas`). Un concepto NULL = la fuente no "
+        "lo desglosa. origen: 'export' (el broker lo desglosa), 'boleto', 'calculado' (importe - cantidad x "
+        "precio exacto, solo el total), 'estimado' (con precio redondeado), 'tarifa_asumida' (la formula del "
+        "tarifario, confirmada con una muestra de boletos). La auditoria nunca mezcla origenes. `fuente` = "
+        "archivo y fila / numero de operacion. No reemplaza `operaciones_activos.comision` (historico, sin "
+        "desglose ni moneda). `operacion` (v2.66): 'secundario' o 'licitacion' (suscripcion primaria: otra "
+        "tarifa en `aranceles_broker`).",
+    ),
 ]
 
 INDICES = [
@@ -1301,6 +1491,8 @@ INDICES = [
     "CREATE INDEX idx_pasivos_propiedad ON pasivos (propiedad_id);",
     "CREATE INDEX idx_pagos_pasivo_pasivo ON pagos_pasivo (pasivo_id);",
     "CREATE INDEX idx_gastos_propiedad_propiedad ON gastos_propiedad (propiedad_id);",
+    "CREATE INDEX idx_indicadores_cargas_indicador ON indicadores_cargas (indicador_id, intento_en);",
+    "CREATE INDEX idx_indicadores_cargas_intento ON indicadores_cargas (intento_en);",
 ]
 
 

@@ -10,7 +10,7 @@ generado: automáticamente por database/generar_doc_schema.py
 > No editar a mano: los cambios se pierden la próxima vez que se genere.
 > Para actualizarlo, correr el script después de cada migración y commitear el resultado.
 
-**Resumen:** 42 tablas · 6 vistas · 29 relaciones (foreign keys).
+**Resumen:** 48 tablas · 6 vistas · 33 relaciones (foreign keys).
 
 El porqué de las decisiones de diseño está en [las decisiones de arquitectura](../decisiones/README.md).
 
@@ -21,8 +21,11 @@ Solo muestra las tablas que tienen relaciones declaradas con otras.
 ```mermaid
 erDiagram
     alquileres }o--|| propiedades : "propiedad_id"
+    bitacora_cartera }o--|| bitacora_cartera : "corrige_id"
     bonos_referencia }o--|| activos : "activo_id"
+    calendario_publicaciones }o--|| indicadores_catalogo : "indicador_id"
     categorias }o--|| categorias : "categoria_padre_id"
+    costos_operacion }o--|| operaciones_activos : "operacion_id"
     cronograma_pagos_bonos }o--|| activos : "activo_id"
     cuentas }o--|| contenedores : "contenedor_id"
     dividendos_proyectados }o--|| activos : "activo_id"
@@ -35,6 +38,7 @@ erDiagram
     flujos_esperados }o--|| activos : "activo_id"
     gastos_propiedad }o--|| propiedades : "propiedad_id"
     indicadores_anotaciones }o--|| indicadores_catalogo : "indicador_id"
+    indicadores_cargas }o--|| indicadores_catalogo : "indicador_id"
     movimientos }o--|| categorias : "categoria_id"
     movimientos }o--|| cuentas : "cuenta_destino_id"
     movimientos }o--|| cuentas : "cuenta_origen_id"
@@ -55,11 +59,15 @@ erDiagram
 
 - [activos](#activos)
 - [alquileres](#alquileres)
+- [aranceles_broker](#aranceles_broker)
 - [benchmarks_macro](#benchmarks_macro)
+- [bitacora_cartera](#bitacora_cartera)
 - [bonos_referencia](#bonos_referencia)
+- [calendario_publicaciones](#calendario_publicaciones)
 - [categorias](#categorias)
 - [cierres_mensuales](#cierres_mensuales)
 - [contenedores](#contenedores)
+- [costos_operacion](#costos_operacion)
 - [cronograma_pagos_bonos](#cronograma_pagos_bonos)
 - [cuentas](#cuentas)
 - [dividendos_proyectados](#dividendos_proyectados)
@@ -69,6 +77,7 @@ erDiagram
 - [fundamentales_rv](#fundamentales_rv)
 - [gastos_propiedad](#gastos_propiedad)
 - [indicadores_anotaciones](#indicadores_anotaciones)
+- [indicadores_cargas](#indicadores_cargas)
 - [indicadores_catalogo](#indicadores_catalogo)
 - [macro_historico](#macro_historico)
 - [maquina_fases](#maquina_fases)
@@ -79,6 +88,7 @@ erDiagram
 - [pagos_pasivo](#pagos_pasivo)
 - [parametros_rv](#parametros_rv)
 - [pasivos](#pasivos)
+- [patrimonio_diario](#patrimonio_diario)
 - [precios](#precios)
 - [precios_candidatas](#precios_candidatas)
 - [propiedades](#propiedades)
@@ -126,6 +136,30 @@ erDiagram
 
 - `propiedad_id` → `propiedades.id`
 
+### aranceles_broker
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `id` | INTEGER |  |  | ✓ |
+| `entidad` | TEXT | sí |  |  |
+| `concepto` | TEXT | sí |  |  |
+| `perfil` | TEXT | sí |  |  |
+| `categoria` | TEXT | sí |  |  |
+| `moneda` | TEXT | sí | '*' |  |
+| `operacion` | TEXT | sí | 'secundario' |  |
+| `pct` | REAL |  |  |  |
+| `pct_maximo` | REAL |  |  |  |
+| `tna` | REAL |  |  |  |
+| `minimo` | REAL |  |  |  |
+| `minimo_moneda` | TEXT |  |  |  |
+| `iva` | INTEGER | sí |  |  |
+| `vigente_desde` | DATE | sí |  |  |
+| `vigente_hasta` | DATE |  |  |  |
+| `fuente_tipo` | TEXT | sí |  |  |
+| `fuente_archivo` | TEXT |  |  |  |
+| `notas` | TEXT |  |  |  |
+| `creado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
 ### benchmarks_macro
 
 | Columna | Tipo | Obligatoria | Default | Clave primaria |
@@ -136,6 +170,25 @@ erDiagram
 | `fuente` | TEXT | sí |  |  |
 | `actualizado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
 | `detalle_json` | TEXT |  |  |  |
+
+### bitacora_cartera
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `id` | INTEGER |  |  | ✓ |
+| `fecha` | DATE | sí |  |  |
+| `tipo` | TEXT | sí |  |  |
+| `id_ref` | TEXT |  |  |  |
+| `titulo` | TEXT | sí |  |  |
+| `resumen` | TEXT | sí |  |  |
+| `estado` | TEXT | sí |  |  |
+| `nota_vault` | TEXT |  |  |  |
+| `corrige_id` | INTEGER |  |  |  |
+| `creado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
+**Relaciones:**
+
+- `corrige_id` → `bitacora_cartera.id`
 
 ### bonos_referencia
 
@@ -153,6 +206,21 @@ erDiagram
 **Relaciones:**
 
 - `activo_id` → `activos.id`
+
+### calendario_publicaciones
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `id` | INTEGER |  |  | ✓ |
+| `indicador_id` | TEXT | sí |  |  |
+| `fecha_esperada` | DATE | sí |  |  |
+| `periodo` | TEXT |  |  |  |
+| `fuente_calendario` | TEXT | sí |  |  |
+| `cargado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
+**Relaciones:**
+
+- `indicador_id` → `indicadores_catalogo.id`
 
 ### categorias
 
@@ -191,6 +259,29 @@ erDiagram
 | `notas` | TEXT |  |  |  |
 | `creado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
 | `pct_propiedad` | REAL | sí | 100 |  |
+
+### costos_operacion
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `operacion_id` | INTEGER |  |  | ✓ |
+| `moneda` | TEXT | sí |  |  |
+| `monto_bruto` | REAL |  |  |  |
+| `costo_total` | REAL | sí |  |  |
+| `arancel` | REAL |  |  |  |
+| `iva` | REAL |  |  |  |
+| `derechos_mercado` | REAL |  |  |  |
+| `derechos_moneda` | TEXT |  |  |  |
+| `otros` | REAL |  |  |  |
+| `origen` | TEXT | sí |  |  |
+| `operacion` | TEXT | sí | 'secundario' |  |
+| `fuente` | TEXT |  |  |  |
+| `notas` | TEXT |  |  |  |
+| `creado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
+**Relaciones:**
+
+- `operacion_id` → `operaciones_activos.id`
 
 ### cronograma_pagos_bonos
 
@@ -362,6 +453,31 @@ erDiagram
 | `actualizado` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
 | `umbral_d3m_valor` | REAL |  |  |  |
 | `umbral_d3m_direccion` | TEXT |  |  |  |
+| `rojo_valor` | REAL |  |  |  |
+| `umbral_inclusivo` | INTEGER | sí | 0 |  |
+| `rojo_d3m_valor` | REAL |  |  |  |
+
+**Relaciones:**
+
+- `indicador_id` → `indicadores_catalogo.id`
+
+### indicadores_cargas
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `id` | INTEGER |  |  | ✓ |
+| `indicador_id` | TEXT | sí |  |  |
+| `intento_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+| `origen` | TEXT | sí |  |  |
+| `ok` | INTEGER | sí |  |  |
+| `error` | TEXT |  |  |  |
+| `filas_nuevas` | INTEGER | sí | 0 |  |
+| `filas_actualizadas` | INTEGER | sí | 0 |  |
+| `ultima_fecha_previa` | DATE |  |  |  |
+| `ultima_fecha_fuente` | DATE |  |  |  |
+| `periodo_nuevo` | INTEGER | sí | 0 |  |
+| `proxima_esperada` | DATE |  |  |  |
+| `proxima_tipo` | TEXT |  |  |  |
 
 **Relaciones:**
 
@@ -385,6 +501,8 @@ erDiagram
 | `clave_benchmark` | TEXT |  |  |  |
 | `decimales` | INTEGER | sí | 2 |  |
 | `semaforo` | TEXT |  |  |  |
+| `max_dias_sin_dato` | INTEGER |  |  |  |
+| `grafico` | TEXT |  |  |  |
 
 ### macro_historico
 
@@ -533,6 +651,16 @@ erDiagram
 **Relaciones:**
 
 - `propiedad_id` → `propiedades.id`
+
+### patrimonio_diario
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `fecha` | DATE |  |  | ✓ |
+| `patrimonio_bruto_usd` | REAL | sí |  |  |
+| `deudas_usd` | REAL | sí | 0 |  |
+| `origen` | TEXT | sí |  |  |
+| `creado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
 
 ### precios
 

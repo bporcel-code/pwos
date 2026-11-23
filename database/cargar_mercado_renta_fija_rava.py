@@ -47,6 +47,15 @@ tabla cacheada, refresco periodico en horario de mercado). Ahi
 base. Corrido a mano fuera de Docker, `configuracion.ruta_db()` usa la
 base de la configuracion (el `database/pwos.db` del repo es un stub de 0
 bytes -- escribir ahi seria un no-op silencioso).
+
+Backup (decision del usuario, 2026-11-07): este script NO hace backup por
+corrida, a diferencia del resto de los cargadores. Corre cada 30 min en
+horario de mercado y solo escribe `mercado_renta_fija_rava`, una tabla de
+referencia 100% derivada de Rava que se rearma sola en la corrida siguiente.
+La cubren los backups diarios que hacen los otros jobs antes de escribir
+(precios 18:05, snapshot de bonos 18:00, indicadores macro 19:00), que son
+posteriores a la ultima corrida del dia (17:30). El resguardo propio es la
+transaccion unica con rollback + `integrity_check` despues del commit.
 """
 import sqlite3
 from datetime import date, datetime, timezone

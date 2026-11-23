@@ -29,6 +29,7 @@ tags: [pwos, roadmap]
 | **Tesis de inversión** | Bitácoras por área con umbrales medibles que se chequean solos |
 | **Flujo de cobros** | Cupones, dividendos y alquileres: estimado vs. cobrado, mes a mes |
 | **Real Estate** | Propiedades, valuaciones, alquileres, gastos, deuda, TIR y VPN, co-propiedad |
+| **Comisiones por broker** | Tarifarios publicados con copia fechada, costo de cada operación por concepto, auditoría contra lo cobrado y comparación por tipo de activo |
 | **Documentación** | ADRs, arquitectura, modelo de dominio, schema generado automáticamente, glosario |
 
 ## En curso

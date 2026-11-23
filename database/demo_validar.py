@@ -7,7 +7,11 @@
    estimados, y la ecuacion de cada cierre mensual.
 3. Privacidad: vuelca todos los textos de demo.db y les pasa los patrones
    prohibidos de la publicacion (privado/herramientas/publicacion/patrones_prohibidos.txt,
-   si existe; fuera del repo privado no hay patrones y se saltea).
+   si existe; fuera del repo privado no hay patrones y se saltea). Las listas
+   COMPLETAS del mercado (bonos de Rava, CEDEARs de BYMA, bonos de referencia)
+   son excepcion solo si se verifica en la corrida que siguen siendo el
+   universo entero y no salen de tenencias (LISTAS_MERCADO); mas un control
+   positivo: ningun ticker del usuario como tenencia del inversor ficticio.
 4. Ortografia: los textos que escribe el inversor (tesis, reflexiones,
    anotaciones, fases, notas) sin palabras que pierden la tilde o la enie.
 5. Nada en vivo: ningun endpoint sale a la red (ni por la cache), y ningun
@@ -259,6 +263,104 @@ def ortografia(con) -> tuple[list[str], int]:
     return hallazgos, len(textos)
 
 
+# --- Listas COMPLETAS del mercado (2026-11-20, pedido del usuario) -------------
+# Los patrones `ticker_propio` / `institucion` encuentran tickers e instituciones
+# del usuario dentro de listas del mercado entero que la demo necesita (todo el
+# universo de bonos de Rava, todos los CEDEARs de BYMA). Ahi no cuentan nada de
+# su cartera: estan TODOS los del mercado. Cada excepcion queda escrita con por
+# que la lista es completa y como se verifico que NO se arma con las tenencias, y
+# ademas se VERIFICA en cada corrida (`_verificar_listas_mercado`): si la
+# verificacion de una tabla falla, la excepcion no se aplica (los hallazgos
+# vuelven) y se avisa por que. Regla: si una lista de referencia saliera de la
+# cartera del usuario, no va como excepcion: se corrige la lista.
+#
+# Verificado el 2026-11-20 sobre el codigo y la demo regenerada (corte 2026-10-28):
+LISTAS_MERCADO = {
+    "mercado_renta_fija_rava": (
+        "TODO el listado de bonos que publica Rava (rava_client.obtener_referencia_bonos, ~900 especies): "
+        "cargar_mercado_renta_fija_rava.py inserta cada especie del listado, sin filtrar; `nombre` viene tal cual "
+        "de Rava. La cartera solo interviene en el calculo del precio limpio de los bonos con cronograma propio "
+        "(en la demo, los del inversor ficticio), no en que filas hay."),
+    "mercado_renta_fija_historico": (
+        "foto diaria de las MISMAS especies de mercado_renta_fija_rava (cargar_mercado_renta_fija_historico.py); "
+        "la cartera solo agrega carry/BPV y en_cartera = 1 en los bonos con posicion (en la demo, los del "
+        "inversor ficticio). Solo se exceptuan filas con en_cartera = 0."),
+    "ratios_cedear": (
+        "TODA la lista oficial de CEDEARs del PDF de BYMA (cargar_ratios_cedear.py, ~440; el Excel de Comafi solo "
+        "enriquece emisor/ISIN); sin altas a mano. `nombre` es la razon social del subyacente (ej. bancos "
+        "extranjeros emisores de ADR)."),
+    "activos": (
+        "solo los bonos de REFERENCIA que da de alta alta_activos_referencia.py: todos los Bonares, Globales y CER "
+        "del listado de Rava (clasificar_bonos.clasificar sobre mercado_renta_fija_rava, sin mirar tenencias; en "
+        "modo demo `bonos.categoria_override` esta vacio). Solo se exceptuan esos tickers y solo si no tienen "
+        "operaciones."),
+}
+COLUMNAS_LISTAS_MERCADO = {
+    ("mercado_renta_fija_rava", "ticker"), ("mercado_renta_fija_rava", "nombre"),
+    ("mercado_renta_fija_historico", "ticker"),
+    ("ratios_cedear", "ticker_byma"), ("ratios_cedear", "ticker_origen"), ("ratios_cedear", "nombre"),
+    ("activos", "ticker"),
+}
+ETIQUETAS_LISTAS_MERCADO = {"ticker_propio", "institucion"}
+MINIMO_ESPECIES_RAVA = 800
+MINIMO_CEDEARS_BYMA = 300
+
+
+def _verificar_listas_mercado(con) -> tuple[dict, list[str]]:
+    """({tabla: filtro de valores exceptuables o None = toda la columna},
+    [motivo de cada tabla cuya verificacion fallo]). Una tabla que no pasa no
+    entra al dict: sus hallazgos se informan."""
+    ok, fallas = {}, []
+    rava = {r[0] for r in con.execute("SELECT ticker FROM mercado_renta_fija_rava;")}
+    fuentes_rava = {r[0] for r in con.execute("SELECT DISTINCT fuente FROM mercado_renta_fija_rava;")}
+    if len(rava) >= MINIMO_ESPECIES_RAVA and fuentes_rava == {"rava"}:
+        ok["mercado_renta_fija_rava"] = None
+    else:
+        fallas.append(f"mercado_renta_fija_rava: {len(rava)} especies (minimo {MINIMO_ESPECIES_RAVA}), "
+                      f"fuentes {sorted(map(str, fuentes_rava))}")
+    hist = {r[0] for r in con.execute("SELECT DISTINCT ticker FROM mercado_renta_fija_historico;")}
+    if hist and hist <= rava:
+        ok["mercado_renta_fija_historico"] = {r[0] for r in con.execute(
+            "SELECT DISTINCT ticker FROM mercado_renta_fija_historico WHERE en_cartera = 0 AND ticker NOT IN "
+            "(SELECT ticker FROM mercado_renta_fija_historico WHERE en_cartera = 1);")}
+    else:
+        fallas.append(f"mercado_renta_fija_historico: {len(hist - rava)} tickers fuera del listado de Rava")
+    n_cedears = con.execute("SELECT COUNT(*) FROM ratios_cedear;").fetchone()[0]
+    fuentes_cedear = {r[0] for r in con.execute("SELECT DISTINCT fuente_ratio FROM ratios_cedear;")}
+    if n_cedears >= MINIMO_CEDEARS_BYMA and all(str(f).startswith("byma") for f in fuentes_cedear):
+        ok["ratios_cedear"] = None
+    else:
+        fallas.append(f"ratios_cedear: {n_cedears} CEDEARs (minimo {MINIMO_CEDEARS_BYMA}), "
+                      f"fuentes {sorted(map(str, fuentes_cedear))}")
+    import configuracion
+    from alta_activos_referencia import CATEGORIA_A_TIPO_MONEDA
+    from clasificar_bonos import clasificar
+    override = configuracion.get("bonos", "categoria_override", default={}) or {}
+    if override:
+        fallas.append(f"activos: bonos.categoria_override de la demo no esta vacio ({sorted(override)})")
+    else:
+        universo = {t for t, ti, leg in con.execute(
+            "SELECT ticker, tipo_instrumento, legislacion FROM mercado_renta_fija_rava;")
+            if clasificar(t, ti, leg) in CATEGORIA_A_TIPO_MONEDA}
+        operados = {r[0] for r in con.execute(
+            "SELECT DISTINCT a.ticker FROM operaciones_activos o JOIN activos a ON a.id = o.activo_id;")}
+        ok["activos"] = universo - operados
+    return ok, fallas
+
+
+def tenencias_con_ticker_propio(con, rx) -> list[str]:
+    """Control positivo: ningun ticker del usuario puede ser una TENENCIA del
+    inversor ficticio (operaciones, cronograma de cobros o en_cartera = 1)."""
+    consultas = {
+        "operaciones_activos": "SELECT DISTINCT a.ticker FROM operaciones_activos o JOIN activos a ON a.id = o.activo_id;",
+        "cronograma_pagos_bonos": "SELECT DISTINCT a.ticker FROM cronograma_pagos_bonos c JOIN activos a ON a.id = c.activo_id;",
+        "mercado_renta_fija_historico (en_cartera = 1)":
+            "SELECT DISTINCT ticker FROM mercado_renta_fija_historico WHERE en_cartera = 1;",
+    }
+    return [f"{donde} [ticker_propio, tenencia del inversor ficticio]: {t}"
+            for donde, sql in consultas.items() for (t,) in con.execute(sql) if t and rx.search(t)]
+
+
 def privacidad(con) -> tuple[list[str] | None, int]:
     if not PATRONES.exists():
         return None, 0   # sin patrones: fuera del repo privado no se corre
@@ -268,7 +370,18 @@ def privacidad(con) -> tuple[list[str] | None, int]:
             etiqueta, rx = [x.strip() for x in linea.split("|", 1)]
             if etiqueta not in ETIQUETAS_NO_APLICAN:
                 patrones.append((etiqueta, re.compile(rx)))
-    hallazgos, textos = [], 0
+    listas_ok, fallas_listas = _verificar_listas_mercado(con)
+    hallazgos = [f"excepcion de lista de mercado NO verificada (sus hallazgos cuentan): {f}" for f in fallas_listas]
+    textos = 0
+
+    def es_lista_de_mercado(tabla, col, etiqueta, valor) -> bool:
+        if etiqueta not in ETIQUETAS_LISTAS_MERCADO or (tabla, col) not in COLUMNAS_LISTAS_MERCADO:
+            return False
+        if tabla not in listas_ok:
+            return False
+        permitidos = listas_ok[tabla]
+        return permitidos is None or valor in permitidos
+
     for (tabla,) in con.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';").fetchall():
         columnas = [r[1] for r in con.execute(f'PRAGMA table_info("{tabla}")') if (r[2] or "").upper() in ("TEXT", "")]
         for col in columnas:
@@ -278,7 +391,12 @@ def privacidad(con) -> tuple[list[str] | None, int]:
                     if rx.search(valor):
                         if (f"{tabla}.{col}", etiqueta) in EXCEPCIONES_BASE:
                             continue
+                        if es_lista_de_mercado(tabla, col, etiqueta, valor):
+                            continue
                         hallazgos.append(f"{tabla}.{col} [{etiqueta}]: {valor[:120]}")
+    for etiqueta, rx in patrones:
+        if etiqueta == "ticker_propio":
+            hallazgos += tenencias_con_ticker_propio(con, rx)
     return hallazgos, textos
 
 

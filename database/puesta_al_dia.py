@@ -54,12 +54,15 @@ import shutil
 import sqlite3
 import sys
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
 import configuracion
+
+import cargas_macro as cm
+from backup_sqlite import backup_consistente
 
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 DB_PATH = configuracion.ruta_db()
@@ -128,6 +131,7 @@ class Contexto:
         self.rellenos: list[dict] = []
         self.errores: list[dict] = []
         self.pendientes: dict[str, list[str]] = {}
+        self.inicio_utc = cm.ahora_utc()   # para anotar las corridas que fallan enteras (v2.52)
 
     # --- log (en memoria + tabla si hay conexion de escritura)
     def log(self, tarea, accion, fecha=None, filas=0, fuente=None, detalle=None):
@@ -154,13 +158,8 @@ class Contexto:
         justifica un backup de toda la base.)"""
         if not self.backup_hecho and not self.dry_run:
             backup = self.db_path.parent / "backups" / f"pwos_backup_pre-puesta-al-dia_{self.ahora:%Y-%m-%d_%H%M%S}.db"
-            backup.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(self.db_path, backup)
-            chk = sqlite3.connect(backup)
-            ok = chk.execute("PRAGMA integrity_check;").fetchone()[0]
-            chk.close()
-            if ok != "ok":
-                raise RuntimeError(f"backup corrupto ({ok})")
+            # API de backup de SQLite: consistente aunque otro job de n8n este escribiendo (2026-11-06).
+            backup_consistente(self.db_path, backup)
             self.backup_hecho = True
         return self._abrir()
 
@@ -370,11 +369,15 @@ def tarea_tbill(ctx: Contexto, solo_detectar: bool = False):
 
 def _insertar_macro(ctx: Contexto, clave: str, filas: list[tuple], fuente: str, ultima_previa: str):
     n = len(filas)
-    if filas and not ctx.dry_run:
-        con = ctx.escritura()
+    if not ctx.dry_run:
+        # El intento queda en indicadores_cargas (v2.52, camino puesta_al_dia), traiga o no filas.
+        con = ctx.escritura() if filas else ctx._abrir()
+        previa, esperada = cm.antes_de_cargar(con, clave)
         con.execute("BEGIN;")
         try:
             n = sum(con.execute("INSERT OR IGNORE INTO macro_historico (clave, fecha, valor) VALUES (?,?,?);", f).rowcount for f in filas)
+            cm.registrar(con, clave, "puesta_al_dia", ok=True, filas_nuevas=n, ultima_fecha_previa=previa,
+                         ultima_fecha_fuente=max((f[1] for f in filas), default=None), esperada=esperada)
             con.execute("COMMIT;")
         except Exception:
             con.execute("ROLLBACK;")
@@ -398,14 +401,34 @@ def _antiguedad_horas(ts: str | None, ahora: datetime) -> float | None:
     if not ts:
         return None
     t = datetime.fromisoformat(ts.replace(" ", "T"))
-    # `actualizado_en` se escribe con datetime.now() del proceso que corrio (UTC en el contenedor,
-    # hora local en la PC): el error maximo es de 3 h, que absorbe MACRO_VENCIDO_HORAS.
+    # `actualizado_en` se escribe con datetime.now() del proceso que corrio: hora local en la PC y,
+    # desde que el contenedor corre con TZ=America/Argentina/Cordoba, tambien ahi. Las filas escritas
+    # antes en el contenedor quedaron en UTC: hasta que se reescriban, el error es de 3 h, que absorbe
+    # MACRO_VENCIDO_HORAS.
     return (ahora.replace(tzinfo=None) - t).total_seconds() / 3600
 
 
 def _ultimo_error_reciente(ctx: Contexto, tarea: str) -> bool:
     r = ctx.ro.execute("SELECT MAX(creado_en) FROM puesta_al_dia_log WHERE tarea=? AND accion='error';", (tarea,)).fetchone()[0]
     return bool(r) and (datetime.utcnow() - datetime.fromisoformat(r)).total_seconds() < REINTENTO_ERROR_HORAS * 3600  # creado_en = UTC
+
+
+# Tarea de puesta_al_dia -> camino de indicadores_cargas que reejecuta (v2.52).
+CAMINO_DE_TAREA = {"macro": "benchmarks", "economia_real": "economia_real", "zpindex": "zpindex",
+                   "indicadores_macro": "macro"}
+
+
+def _anotar_corrida_fallida(ctx: Contexto, tarea: str, error: str) -> None:
+    """La reejecucion fallo entera: error para cada indicador del camino que
+    no llego a registrar nada en esta corrida. Nunca tapa el error original."""
+    origen = CAMINO_DE_TAREA.get(tarea)
+    if not origen or ctx.dry_run:
+        return
+    try:
+        con = ctx._abrir()
+        cm.registrar_corrida_fallida(con, origen, cm.indicadores_del_camino(con, origen), ctx.inicio_utc, error)
+    except Exception as e:
+        print(f"  (no se pudo anotar la corrida fallida en indicadores_cargas: {type(e).__name__}: {e})")
 
 
 def _reejecutar(ctx: Contexto, tarea: str, modulo: str, motivo: str, solo_detectar: bool):
@@ -422,6 +445,7 @@ def _reejecutar(ctx: Contexto, tarea: str, modulo: str, motivo: str, solo_detect
         if not ctx.dry_run:
             mod.cargar(ctx.db_path)
     except BaseException as e:      # incluye SystemExit de los cargadores
+        _anotar_corrida_fallida(ctx, tarea, f"{modulo}: {type(e).__name__}: {e}")
         raise RuntimeError(f"{modulo}: {type(e).__name__}: {e}") from e
     ctx.log(tarea, "reejecutado", None, 0, modulo, motivo)
     ctx.rellenos.append({"tarea": tarea, "filas": None, "fuente": f"reejecucion de {modulo}"})
@@ -435,6 +459,24 @@ def tarea_macro(ctx: Contexto, solo_detectar: bool = False):
     if not vencido:
         return {"vencido": False}
     return _reejecutar(ctx, "macro", "cargar_benchmarks_macro.py", f"benchmarks_macro con {edad:.0f} h de antiguedad (job de las 7:00 no corrio)", solo_detectar)
+
+
+def tarea_indicadores_macro(ctx: Contexto, solo_detectar: bool = False):
+    """Refresco de cargar_indicadores_macro.py (n8n "Indicadores Macros", 19 h)
+    que no corrio (PC apagada el 29-10 y el 04-11): misma regla que benchmarks,
+    mas de MACRO_VENCIDO_HORAS desde el ultimo intento del camino `macro` en
+    indicadores_cargas (v2.52) y despues de las 8."""
+    if ctx.ro.execute("SELECT 1 FROM sqlite_master WHERE name = 'indicadores_cargas';").fetchone() is None:
+        return {"vencido": False}
+    ts = ctx.ro.execute("SELECT MAX(intento_en) FROM indicadores_cargas WHERE origen = 'macro';").fetchone()[0]
+    ahora_utc = ctx.ahora.astimezone(timezone.utc).replace(tzinfo=None) if ctx.ahora.tzinfo else ctx.ahora
+    edad = _antiguedad_horas(ts, ahora_utc)
+    vencido = edad is None or (edad > MACRO_VENCIDO_HORAS and ctx.ahora.hour >= 8)
+    if not vencido:
+        return {"vencido": False}
+    motivo = (f"indicadores macro: {edad:.0f} h sin corrida (job de las 19:00 no corrio)" if edad is not None
+              else "indicadores macro: sin corridas registradas")
+    return _reejecutar(ctx, "indicadores_macro", "cargar_indicadores_macro.py", motivo, solo_detectar)
 
 
 def _mensual_vencido(ctx: Contexto, claves: tuple[str, ...]) -> bool:
@@ -557,6 +599,7 @@ def tarea_snapshot_bonos(ctx: Contexto, solo_detectar: bool = False):
 TAREAS = [
     ("precios_rv", tarea_precios_rv), ("precios_fx", tarea_precios_fx), ("precios_rf", tarea_precios_rf),
     ("riesgo_pais", tarea_riesgo_pais), ("tbill_3m", tarea_tbill), ("macro", tarea_macro),
+    ("indicadores_macro", tarea_indicadores_macro),
     ("mensuales", tarea_mensuales), ("snapshot_bonos", tarea_snapshot_bonos),
     ("dividendos", tarea_dividendos),
 ]
@@ -627,6 +670,8 @@ def ejecutar(db_path: Path = DB_PATH, dry_run: bool = False, ahora: datetime | N
                 if ctx.rw is not None and ctx.rw.in_transaction:
                     ctx.rw.execute("ROLLBACK;")
                 ctx.log(nombre, "error", None, 0, None, f"{type(e).__name__}: {e}"[:500])
+                if nombre in ("riesgo_pais", "tbill_3m") and not ctx.dry_run:
+                    cm.registrar_error(ctx._abrir(), [nombre], "puesta_al_dia", f"{type(e).__name__}: {e}")
         alertas = _alertas(ctx)
         for a in alertas:
             ctx.log(a["tarea"], "alerta", None, 0, None, a["clave"])

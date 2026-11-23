@@ -187,7 +187,18 @@ def _efectivo_a_fecha(con, fecha: str) -> tuple[float | None, list[str]]:
     return total, []
 
 
-def patrimonio_a_fecha(con, fecha: str) -> dict:
+def _precio_ultima_rueda(con, sql_exacto: str, sql_ventana: str, args: tuple, fecha: str, dias: int):
+    """Precio exacto de `fecha`, o -- con `dias` > 0 -- el ultimo dentro de los
+    `dias` anteriores: en un fin de semana o feriado, el precio de un activo
+    que cotiza ES el cierre de la ultima rueda (2026-11-23, decision del usuario)."""
+    row = con.execute(sql_exacto, args + (fecha,)).fetchone()
+    if row is None and dias > 0:
+        desde = (date.fromisoformat(fecha) - timedelta(days=dias)).isoformat()
+        row = con.execute(sql_ventana, args + (fecha, desde)).fetchone()
+    return row
+
+
+def patrimonio_a_fecha(con, fecha: str, dias_ultima_rueda: int = 0) -> dict:
     """Patrimonio total (efectivo + invertido) en USD, reconstruido
     COMO SI fuera esa fecha -- replay de `movimientos` para posiciones
     y saldos, `precios` para valorizar (SOLO match exacto de fecha, sin
@@ -211,22 +222,42 @@ def patrimonio_a_fecha(con, fecha: str) -> dict:
     (mas simple, pero le pondria un techo artificial a fechas viejas que
     en el futuro SI puedan calificar de verdad, ej. si se consigue
     precio historico real de bonos) -- la condicion es sobre el
-    CONTENIDO de la cartera ese dia, no sobre el calendario."""
+    CONTENIDO de la cartera ese dia, no sobre el calendario.
+
+    `dias_ultima_rueda` (2026-11-23, decision del usuario): con > 0, un activo (o el
+    dolar) sin precio ese dia toma el ultimo dentro de esos dias -- en un
+    fin de semana o feriado vale el cierre de la ultima rueda. Lo usa solo
+    el punto provisorio (la foto del cierre cae el dia 1, que puede ser
+    domingo); el default 0 deja el match exacto para las anclas de
+    Modified Dietz. Los saldos y posiciones siguen siendo los de `fecha`."""
     faltantes: list[str] = []
 
     efectivo_usd, motivos_efectivo = _efectivo_a_fecha(con, fecha)
     faltantes += motivos_efectivo
 
-    mep_hist = precio_fx_historico(con, "USD_MEP", fecha)
-    ccl_hist = precio_fx_historico(con, "USD_CCL", fecha)
+    def fx(ticker):
+        if not dias_ultima_rueda:
+            return precio_fx_historico(con, ticker, fecha)
+        row = _precio_ultima_rueda(
+            con,
+            "SELECT p.precio FROM precios p JOIN activos a ON a.id = p.activo_id WHERE a.ticker = ? AND p.fecha = ?;",
+            "SELECT p.precio FROM precios p JOIN activos a ON a.id = p.activo_id WHERE a.ticker = ? "
+            "AND p.fecha < ? AND p.fecha >= ? ORDER BY p.fecha DESC LIMIT 1;",
+            (ticker,), fecha, dias_ultima_rueda)
+        return row[0] if row else None
+
+    mep_hist = fx("USD_MEP")
+    ccl_hist = fx("USD_CCL")
 
     invertido_usd = 0.0
     tickers = _tickers_vigentes_a_fecha(con, fecha)
     for activo_id, ticker, tipo_activo, cantidad in tickers:
-        precio_row = con.execute(
+        precio_row = _precio_ultima_rueda(
+            con,
             "SELECT precio, moneda FROM precios WHERE activo_id = ? AND fecha = ?;",
-            (activo_id, fecha),
-        ).fetchone()
+            "SELECT precio, moneda FROM precios WHERE activo_id = ? AND fecha < ? AND fecha >= ? "
+            "ORDER BY fecha DESC LIMIT 1;",
+            (activo_id,), fecha, dias_ultima_rueda)
         if precio_row is None:
             faltantes.append(f"{ticker}: sin precio cargado para {fecha}")
             continue
@@ -530,6 +561,9 @@ def serie_rendimiento(con, fechas_ancla: list[str]) -> list[dict]:
 # caja y en el aporte: no sesga el rendimiento. Se reemplaza solo cuando se
 # carga el cierre real del mes.
 DIAS_BUSCA_CIERRE_PROVISORIO = 7
+# Hasta cuantos dias atras se busca la ultima rueda (fin de semana largo con
+# feriado de 2 dias: del martes al viernes anterior son 4).
+DIAS_ULTIMA_RUEDA_PROVISORIO = 5
 
 
 def _mep_de_dia(con, fecha: str) -> float | None:
@@ -579,7 +613,12 @@ def punto_provisorio(con, hoy: date | None = None) -> dict | None:
     desde = ultimo["fecha_fin"]
     base = {"fecha_inicio": desde, "provisorio": True, "rendimiento_pct": None, "acumulado_pct": None}
 
-    inicio = patrimonio_a_fecha(con, desde)
+    # La foto del cierre cae el dia 1 del mes siguiente, que puede ser fin de
+    # semana o feriado (2026-11-01, domingo: sin precios de titulos, el
+    # provisorio quedo sin calcular todo noviembre). En las dos puntas, los
+    # activos que cotizan se valuan con el cierre de la ULTIMA RUEDA
+    # (decision del usuario, 2026-11-23); saldos y posiciones, los del dia.
+    inicio = patrimonio_a_fecha(con, desde, DIAS_ULTIMA_RUEDA_PROVISORIO)
     if not inicio["completo"]:
         return base | {"motivo": f"PWOS no puede reconstruir el patrimonio del {desde}: {inicio['faltantes'][:3]}"}
     hasta, fin = None, None
@@ -587,7 +626,7 @@ def punto_provisorio(con, hoy: date | None = None) -> dict | None:
         f = (hoy - timedelta(days=i)).isoformat()
         if f <= desde:
             break
-        r = patrimonio_a_fecha(con, f)
+        r = patrimonio_a_fecha(con, f, DIAS_ULTIMA_RUEDA_PROVISORIO)
         if r["completo"]:
             hasta, fin = f, r
             break
@@ -617,3 +656,14 @@ def punto_provisorio(con, hoy: date | None = None) -> dict | None:
         "ultimo_movimiento": ultima_ronda,
         "motivo": None,
     }
+
+
+def verificar_provisorio(con, hoy: date | None = None) -> dict | None:
+    """Control de cierre de cada ronda incremental: el punto provisorio del
+    grafico de Rendimiento tiene que salir con valor (el dashboard lo descarta
+    en silencio si viene con `motivo`). None = todavia no corresponde (hoy es
+    el dia de la foto). Si no se puede calcular, RuntimeError con el motivo."""
+    p = punto_provisorio(con, hoy)
+    if p is not None and p["rendimiento_pct"] is None:
+        raise RuntimeError(f"el provisorio de Rendimiento no se calcula: {p.get('motivo')}")
+    return p

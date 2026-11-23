@@ -73,7 +73,9 @@ import openpyxl
 import requests
 import xlrd
 
-from cargar_benchmarks_macro import upsert_benchmark
+from cargar_benchmarks_macro import indicadores_de_claves, upsert_benchmark
+import cargas_macro as cm
+from backup_sqlite import backup_consistente
 import configuracion
 
 DB_PATH = configuracion.ruta_db()
@@ -399,13 +401,24 @@ def hacer_backup(db_path: Path) -> None:
     backup_dir = db_path.parent / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
     backup_path = backup_dir / f"pwos_backup_pre-indicadores-economia-real_{datetime.now():%Y-%m-%d_%H%M%S}.db"
-    shutil.copy2(db_path, backup_path)
-    con = sqlite3.connect(backup_path)
-    ok = con.execute("PRAGMA integrity_check;").fetchone()[0]
-    con.close()
-    if ok != "ok":
-        raise RuntimeError(f"Backup corrupto (integrity_check={ok}), abortando")
+    # API de backup de SQLite, no copia del archivo: consistente aunque otro proceso escriba (2026-11-06).
+    backup_consistente(db_path, backup_path)
     print(f"Backup OK: {backup_path.name} (integrity_check=ok)")
+
+
+ORIGEN = "economia_real"   # camino en indicadores_cargas (v2.52)
+
+
+def pasos() -> list[tuple]:
+    """(titulo, clave de benchmarks_macro, fetcher). Funcion a nivel de modulo
+    (v2.52): la API la usa para anotar el error si la corrida entera falla."""
+    return [
+        ("Patentamientos (DNRPA)", "patentamientos_interanual_pct", obtener_patentamientos_interanual),
+        ("Construccion (INDEC ISAC)", "construccion_interanual_pct", obtener_construccion_interanual),
+        ("Empleo privado (OEDE/SIPA)", "empleo_privado_interanual_pct", obtener_empleo_privado_interanual),
+        ("Mora de hogares (BCRA)", "mora_hogares_pct", obtener_mora_hogares),
+        ("Industria (INDEC EMI/IPI manufacturero)", "industria_interanual_pct", obtener_industria_interanual),
+    ]
 
 
 def cargar(db_path: Path = DB_PATH) -> None:
@@ -418,20 +431,14 @@ def cargar(db_path: Path = DB_PATH) -> None:
     try:
         con.execute("BEGIN;")
 
-        pasos = [
-            ("Patentamientos (DNRPA)", "patentamientos_interanual_pct", obtener_patentamientos_interanual),
-            ("Construccion (INDEC ISAC)", "construccion_interanual_pct", obtener_construccion_interanual),
-            ("Empleo privado (OEDE/SIPA)", "empleo_privado_interanual_pct", obtener_empleo_privado_interanual),
-            ("Mora de hogares (BCRA)", "mora_hogares_pct", obtener_mora_hogares),
-            ("Industria (INDEC EMI/IPI manufacturero)", "industria_interanual_pct", obtener_industria_interanual),
-        ]
-        for titulo, clave, fn in pasos:
+        for titulo, clave, fn in pasos():
             print(f"=== {titulo} ===")
             try:
                 dato = fn()
-                upsert_benchmark(con, clave, dato, ahora)  # + historial, via indicadores_catalogo
+                upsert_benchmark(con, clave, dato, ahora, origen=ORIGEN)  # + historial, via indicadores_catalogo
             except Exception as e:
                 print(f"  FALLO: {e}")
+                cm.registrar_error(con, indicadores_de_claves(con, [clave]), ORIGEN, f"{type(e).__name__}: {e}")
 
         rotos = con.execute("PRAGMA foreign_key_check;").fetchall()
         if rotos:

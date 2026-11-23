@@ -29,7 +29,25 @@
   "orden": 102,
   "clave_benchmark": null,
   "decimales": 0,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 12
+ },
+ {
+  "id": "reservas_netas_bcra",
+  "nombre": "Reservas netas de encajes (sin swap)",
+  "seccion": "Argentina — Financiero/Cambiario",
+  "unidad": "MUSD",
+  "tipo_delta": "pct",
+  "frecuencia": "diaria",
+  "fuente": "PWOS (derivado)",
+  "serie_origen": "reservas_bcra − encajes_usd_bcra (BCRA 1243), al vuelo; NO resta el swap con China, los pases ni otros pasivos de corto plazo (sobreestima las netas)",
+  "prioridad": 1,
+  "activo": 1,
+  "orden": 102,
+  "clave_benchmark": null,
+  "decimales": 0,
+  "semaforo": null,
+  "max_dias_sin_dato": 12
  },
  {
   "id": "compras_bcra",
@@ -45,7 +63,26 @@
   "orden": 103,
   "clave_benchmark": null,
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 12,
+  "grafico": "barras_positivo"
+ },
+ {
+  "id": "compras_bcra_20r",
+  "nombre": "Compras del BCRA, acumulado 20 ruedas",
+  "seccion": "Argentina — Financiero/Cambiario",
+  "unidad": "MUSD",
+  "tipo_delta": "pp",
+  "frecuencia": "diaria",
+  "fuente": "PWOS (derivado)",
+  "serie_origen": "suma de compras_bcra en las últimas 20 ruedas (calendario: fechas con compras o reservas), al vuelo",
+  "prioridad": 1,
+  "activo": 1,
+  "orden": 103,
+  "clave_benchmark": null,
+  "decimales": 0,
+  "semaforo": null,
+  "max_dias_sin_dato": 12
  },
  {
   "id": "itcrm",
@@ -94,6 +131,23 @@
   "clave_benchmark": "devaluacion_ars_interanual",
   "decimales": 1,
   "semaforo": null
+ },
+ {
+  "id": "encajes_usd_bcra",
+  "nombre": "Cuentas corrientes en moneda extranjera en el BCRA (encajes)",
+  "seccion": "Argentina — Financiero/Cambiario",
+  "unidad": "MUSD",
+  "tipo_delta": "pct",
+  "frecuencia": "diaria",
+  "fuente": "BCRA API estadísticas v4",
+  "serie_origen": "idVariable 1243",
+  "prioridad": 2,
+  "activo": 0,
+  "orden": 106,
+  "clave_benchmark": null,
+  "decimales": 0,
+  "semaforo": null,
+  "max_dias_sin_dato": 12
  },
  {
   "id": "inflacion_interanual",
@@ -157,7 +211,8 @@
   "orden": 110,
   "clave_benchmark": "rem",
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 45
  },
  {
   "id": "rem_devaluacion_esperada_12m",
@@ -173,7 +228,8 @@
   "orden": 111,
   "clave_benchmark": null,
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 45
  },
  {
   "id": "deuda_externa_pct",
@@ -205,7 +261,8 @@
   "orden": 151,
   "clave_benchmark": null,
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "grafico": "barras_positivo"
  },
  {
   "id": "vencimientos_12m",
@@ -237,7 +294,8 @@
   "orden": 153,
   "clave_benchmark": null,
   "decimales": 0,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 200
  },
  {
   "id": "patentamientos_interanual_pct",
@@ -269,7 +327,8 @@
   "orden": 202,
   "clave_benchmark": "construccion_interanual_pct",
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 100
  },
  {
   "id": "empleo_privado_interanual_pct",
@@ -285,7 +344,8 @@
   "orden": 203,
   "clave_benchmark": "empleo_privado_interanual_pct",
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 130
  },
  {
   "id": "mora_hogares_pct",
@@ -301,7 +361,8 @@
   "orden": 204,
   "clave_benchmark": "mora_hogares_pct",
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 110
  },
  {
   "id": "industria_interanual_pct",
@@ -317,7 +378,8 @@
   "orden": 205,
   "clave_benchmark": "industria_interanual_pct",
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 100
  },
  {
   "id": "emae_desest",
@@ -333,7 +395,8 @@
   "orden": 206,
   "clave_benchmark": null,
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 100
  },
  {
   "id": "emae_ia",
@@ -349,7 +412,8 @@
   "orden": 207,
   "clave_benchmark": null,
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 100
  },
  {
   "id": "effr",
@@ -573,7 +637,8 @@
   "orden": 390,
   "clave_benchmark": null,
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "grafico": "barras_positivo"
  },
  {
   "id": "deuda_pbi_eeuu",
@@ -589,7 +654,8 @@
   "orden": 391,
   "clave_benchmark": null,
   "decimales": 1,
-  "semaforo": "ciclo_largo"
+  "semaforo": "ciclo_largo",
+  "max_dias_sin_dato": 230
  },
  {
   "id": "intereses_pbi_eeuu",
@@ -637,7 +703,8 @@
   "orden": 394,
   "clave_benchmark": null,
   "decimales": 2,
-  "semaforo": "ciclo_largo"
+  "semaforo": "ciclo_largo",
+  "max_dias_sin_dato": 10
  },
  {
   "id": "cape",
@@ -669,7 +736,8 @@
   "orden": 396,
   "clave_benchmark": null,
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 180
  },
  {
   "id": "buffett",
@@ -685,7 +753,8 @@
   "orden": 397,
   "clave_benchmark": null,
   "decimales": 0,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 180
  },
  {
   "id": "pe_forward",
@@ -781,7 +850,8 @@
   "orden": 404,
   "clave_benchmark": null,
   "decimales": 0,
-  "semaforo": "ciclo_corto"
+  "semaforo": "ciclo_corto",
+  "grafico": "barras_positivo"
  },
  {
   "id": "subsidios_desempleo_4s",
@@ -893,7 +963,8 @@
   "orden": 452,
   "clave_benchmark": null,
   "decimales": 1,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 10
  },
  {
   "id": "balance_fed",
@@ -985,6 +1056,38 @@
   "fuente": "PWOS (derivado)",
   "serie_origen": "^MERV / USD_CCL (precios), al vuelo",
   "prioridad": 2,
+  "activo": 0,
+  "orden": 505,
+  "clave_benchmark": null,
+  "decimales": 0,
+  "semaforo": null
+ },
+ {
+  "id": "msci_merval",
+  "nombre": "MSCI Merval",
+  "seccion": "Global — Equities",
+  "unidad": "índice",
+  "tipo_delta": "pct",
+  "frecuencia": "diaria",
+  "fuente": "Rava (MSCI Merval de BYMA)",
+  "serie_origen": "mercado.rava.com historico/ind/MERVAL, desde el 19-10-2026 (base 100.000 al 16-10)",
+  "prioridad": 2,
+  "activo": 0,
+  "orden": 504,
+  "clave_benchmark": null,
+  "decimales": 0,
+  "semaforo": null
+ },
+ {
+  "id": "msci_merval_usd_ccl",
+  "nombre": "MSCI Merval en dólares CCL",
+  "seccion": "Global — Equities",
+  "unidad": "índice",
+  "tipo_delta": "pct",
+  "frecuencia": "diaria",
+  "fuente": "PWOS (derivado)",
+  "serie_origen": "msci_merval / USD_CCL (precios), al vuelo",
+  "prioridad": 2,
   "activo": 1,
   "orden": 505,
   "clave_benchmark": null,
@@ -1005,7 +1108,8 @@
   "orden": 601,
   "clave_benchmark": null,
   "decimales": 2,
-  "semaforo": null
+  "semaforo": null,
+  "max_dias_sin_dato": 14
  },
  {
   "id": "oro",
@@ -1063,10 +1167,10 @@
   "tipo_delta": "pct",
   "frecuencia": "mensual",
   "fuente": "Zonaprop zpindex",
-  "serie_origen": "PDF Córdoba (publicación irregular)",
+  "serie_origen": "PDF Córdoba (publicación irregular; historia desde 2020)",
   "prioridad": 3,
   "activo": 1,
-  "orden": 702,
+  "orden": 695,
   "clave_benchmark": "zpindex_cordoba_venta_usd_m2",
   "decimales": 0,
   "semaforo": null
@@ -1081,10 +1185,202 @@
   "fuente": "Zonaprop zpindex",
   "serie_origen": "PDF Rosario (publicación irregular)",
   "prioridad": 3,
-  "activo": 1,
+  "activo": 0,
   "orden": 703,
   "clave_benchmark": "zpindex_rosario_venta_usd_m2",
   "decimales": 0,
+  "semaforo": null
+ },
+ {
+  "id": "zpindex_cordoba_alquiler_ars_mes",
+  "nombre": "Zonaprop Córdoba, alquiler (pesos)",
+  "seccion": "Real Estate (m²)",
+  "unidad": "ARS/mes",
+  "tipo_delta": "pct",
+  "frecuencia": "mensual",
+  "fuente": "Zonaprop zpindex",
+  "serie_origen": "PDF Córdoba, alquiler de la unidad media de 50 m²",
+  "prioridad": 3,
+  "activo": 1,
+  "orden": 696,
+  "clave_benchmark": "zpindex_cordoba_alquiler_ars_mes",
+  "decimales": 0,
+  "semaforo": null
+ },
+ {
+  "id": "zpindex_cordoba_alquiler_usd_m2",
+  "nombre": "Zonaprop Córdoba, alquiler en USD/m²",
+  "seccion": "Real Estate (m²)",
+  "unidad": "USD/m²/mes",
+  "tipo_delta": "pct",
+  "frecuencia": "mensual",
+  "fuente": "PWOS (derivado)",
+  "serie_origen": "alquiler en pesos / MEP promedio del mes / 50 m², al vuelo",
+  "prioridad": 3,
+  "activo": 1,
+  "orden": 697,
+  "clave_benchmark": null,
+  "decimales": 2,
+  "semaforo": null
+ },
+ {
+  "id": "zpindex_cordoba_rentabilidad_pct",
+  "nombre": "Zonaprop Córdoba, rentabilidad bruta (MEP)",
+  "seccion": "Real Estate (m²)",
+  "unidad": "% anual",
+  "tipo_delta": "pp",
+  "frecuencia": "mensual",
+  "fuente": "PWOS (derivado)",
+  "serie_origen": "alquiler USD/m² × 12 / venta USD/m², al vuelo (no la publicada)",
+  "prioridad": 3,
+  "activo": 1,
+  "orden": 698,
+  "clave_benchmark": null,
+  "decimales": 2,
+  "semaforo": null
+ },
+ {
+  "id": "zpindex_caba_alquiler_ars_mes",
+  "nombre": "Zonaprop CABA, alquiler (pesos)",
+  "seccion": "Real Estate (m²)",
+  "unidad": "ARS/mes",
+  "tipo_delta": "pct",
+  "frecuencia": "mensual",
+  "fuente": "Zonaprop zpindex",
+  "serie_origen": "PDF CABA, alquiler de la unidad media de 50 m²",
+  "prioridad": 3,
+  "activo": 1,
+  "orden": 704,
+  "clave_benchmark": "zpindex_caba_alquiler_ars_mes",
+  "decimales": 0,
+  "semaforo": null
+ },
+ {
+  "id": "zpindex_caba_alquiler_usd_m2",
+  "nombre": "Zonaprop CABA, alquiler en USD/m²",
+  "seccion": "Real Estate (m²)",
+  "unidad": "USD/m²/mes",
+  "tipo_delta": "pct",
+  "frecuencia": "mensual",
+  "fuente": "PWOS (derivado)",
+  "serie_origen": "alquiler en pesos / MEP promedio del mes / 50 m², al vuelo",
+  "prioridad": 3,
+  "activo": 1,
+  "orden": 705,
+  "clave_benchmark": null,
+  "decimales": 2,
+  "semaforo": null
+ },
+ {
+  "id": "zpindex_caba_rentabilidad_pct",
+  "nombre": "Zonaprop CABA, rentabilidad bruta (MEP)",
+  "seccion": "Real Estate (m²)",
+  "unidad": "% anual",
+  "tipo_delta": "pp",
+  "frecuencia": "mensual",
+  "fuente": "PWOS (derivado)",
+  "serie_origen": "alquiler USD/m² × 12 / venta USD/m², al vuelo (no la publicada)",
+  "prioridad": 3,
+  "activo": 1,
+  "orden": 706,
+  "clave_benchmark": null,
+  "decimales": 2,
+  "semaforo": null
+ },
+ {
+  "id": "escribanos_caba_monto_medio_usd",
+  "nombre": "Escribanos CABA, monto medio por escritura (USD MEP)",
+  "seccion": "Real Estate (m²)",
+  "unidad": "USD/escritura",
+  "tipo_delta": "pct",
+  "frecuencia": "mensual",
+  "fuente": "PWOS (derivado)",
+  "serie_origen": "monto medio en pesos del Colegio (USD publicado × su dólar oficial) / MEP promedio del mes; hasta 2018-09, sin cepo y sin MEP en la base, el USD publicado; al vuelo",
+  "prioridad": 3,
+  "activo": 1,
+  "orden": 710,
+  "clave_benchmark": null,
+  "decimales": 0,
+  "semaforo": null
+ },
+ {
+  "id": "escribanos_caba_escrituras",
+  "nombre": "Escribanos CABA, escrituras de compraventa",
+  "seccion": "Real Estate (m²)",
+  "unidad": "escrituras/mes",
+  "tipo_delta": "pct",
+  "frecuencia": "mensual",
+  "fuente": "Colegio de Escribanos CABA",
+  "serie_origen": "Excel «Comparativo anual por mes» de las 12 ediciones más recientes",
+  "prioridad": 3,
+  "activo": 1,
+  "orden": 711,
+  "clave_benchmark": null,
+  "decimales": 0,
+  "semaforo": null
+ },
+ {
+  "id": "escribanos_caba_monto_medio_usd_oficial",
+  "nombre": "Escribanos CABA, monto medio por escritura (USD oficial, publicado)",
+  "seccion": "Real Estate (m²)",
+  "unidad": "USD/escritura",
+  "tipo_delta": "pct",
+  "frecuencia": "mensual",
+  "fuente": "Colegio de Escribanos CABA",
+  "serie_origen": "Excel «Cotización y escrituración promedio»",
+  "prioridad": 3,
+  "activo": 0,
+  "orden": 712,
+  "clave_benchmark": null,
+  "decimales": 0,
+  "semaforo": null
+ },
+ {
+  "id": "escribanos_caba_dolar_oficial",
+  "nombre": "Escribanos CABA, dólar oficial usado por el Colegio",
+  "seccion": "Real Estate (m²)",
+  "unidad": "ARS/USD",
+  "tipo_delta": "pct",
+  "frecuencia": "mensual",
+  "fuente": "Colegio de Escribanos CABA",
+  "serie_origen": "Excel «Cotización y escrituración promedio»",
+  "prioridad": 3,
+  "activo": 0,
+  "orden": 713,
+  "clave_benchmark": null,
+  "decimales": 2,
+  "semaforo": null
+ },
+ {
+  "id": "ucema_caba_cierre_usd_m2",
+  "nombre": "UCEMA/RE/MAX, precio de cierre CABA",
+  "seccion": "Real Estate (m²)",
+  "unidad": "USD/m²",
+  "tipo_delta": "pct",
+  "frecuencia": "mensual",
+  "fuente": "UCEMA / RE/MAX (Índice M2 Real)",
+  "serie_origen": "PDF mensual, departamentos, índice general",
+  "prioridad": 3,
+  "activo": 1,
+  "orden": 714,
+  "clave_benchmark": null,
+  "decimales": 0,
+  "semaforo": null
+ },
+ {
+  "id": "ucema_caba_descuento_pct",
+  "nombre": "UCEMA/RE/MAX, descuento de negociación CABA (venta vs. publicado)",
+  "seccion": "Real Estate (m²)",
+  "unidad": "%",
+  "tipo_delta": "pp",
+  "frecuencia": "mensual",
+  "fuente": "UCEMA / RE/MAX (Índice M2 Real)",
+  "serie_origen": "PDF mensual, departamentos, índice general",
+  "prioridad": 3,
+  "activo": 1,
+  "orden": 715,
+  "clave_benchmark": null,
+  "decimales": 2,
   "semaforo": null
  },
  {
@@ -1115,6 +1411,102 @@
   "prioridad": 3,
   "activo": 1,
   "orden": 114,
+  "clave_benchmark": null,
+  "decimales": 2,
+  "semaforo": null
+ },
+ {
+  "id": "vencimientos_me_reservas_netas_pct",
+  "nombre": "Vencimientos en ME 12m / reservas netas de encajes (sin swap)",
+  "seccion": "Argentina — Fiscal y deuda",
+  "unidad": "%",
+  "tipo_delta": "pp",
+  "frecuencia": "trimestral",
+  "fuente": "PWOS (derivado)",
+  "serie_origen": "vencimientos_me_12m / reservas_netas_bcra (fecha del vencimiento o hasta 10 días antes) × 100, al vuelo; las netas no restan el swap: el cociente queda subestimado",
+  "prioridad": 1,
+  "activo": 1,
+  "orden": 154,
+  "clave_benchmark": null,
+  "decimales": 1,
+  "semaforo": null
+ },
+ {
+  "id": "sp500_tr",
+  "nombre": "S&P 500 Total Return",
+  "seccion": "Series por clase de activo",
+  "unidad": "índice",
+  "tipo_delta": "pct",
+  "frecuencia": "diaria",
+  "fuente": "yfinance",
+  "serie_origen": "^SP500TR (dividendos reinvertidos)",
+  "prioridad": 3,
+  "activo": 0,
+  "orden": 901,
+  "clave_benchmark": null,
+  "decimales": 2,
+  "semaforo": null
+ },
+ {
+  "id": "acwi_tr",
+  "nombre": "MSCI ACWI (ETF ACWI, ajustado por dividendos)",
+  "seccion": "Series por clase de activo",
+  "unidad": "USD",
+  "tipo_delta": "pct",
+  "frecuencia": "diaria",
+  "fuente": "yfinance",
+  "serie_origen": "ACWI, cierre ajustado (neto del costo del ETF)",
+  "prioridad": 3,
+  "activo": 0,
+  "orden": 902,
+  "clave_benchmark": null,
+  "decimales": 2,
+  "semaforo": null
+ },
+ {
+  "id": "argt_tr",
+  "nombre": "MSCI Argentina (ETF ARGT, ajustado por dividendos)",
+  "seccion": "Series por clase de activo",
+  "unidad": "USD",
+  "tipo_delta": "pct",
+  "frecuencia": "diaria",
+  "fuente": "yfinance",
+  "serie_origen": "ARGT, cierre ajustado; control del faltante de dividendos del Merval",
+  "prioridad": 3,
+  "activo": 0,
+  "orden": 903,
+  "clave_benchmark": null,
+  "decimales": 2,
+  "semaforo": null
+ },
+ {
+  "id": "us_cpi_nivel",
+  "nombre": "CPI de EE.UU. (nivel)",
+  "seccion": "Series por clase de activo",
+  "unidad": "índice 1982-84=100",
+  "tipo_delta": "pct",
+  "frecuencia": "mensual",
+  "fuente": "BLS / FRED",
+  "serie_origen": "CPIAUCNS (sin desestacionalizar)",
+  "prioridad": 3,
+  "activo": 0,
+  "orden": 904,
+  "clave_benchmark": null,
+  "decimales": 3,
+  "semaforo": null
+ },
+ {
+  "id": "pf_usd_bcra",
+  "nombre": "Tasa de plazo fijo en dólares, personas humanas",
+  "seccion": "Series por clase de activo",
+  "unidad": "% TNA",
+  "tipo_delta": "pp",
+  "frecuencia": "diaria",
+  "fuente": "BCRA",
+  "serie_origen": "API de estadísticas v4, variable 1194",
+  "prioridad": 3,
+  "activo": 0,
+  "orden": 905,
   "clave_benchmark": null,
   "decimales": 2,
   "semaforo": null

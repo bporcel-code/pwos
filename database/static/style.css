@@ -28,6 +28,16 @@
      entidades (tickers, tipos, brokers), son solo para signo. */
   --positivo: #4ade80;
   --negativo: #f87171;
+
+  /* Paleta de SIGNIFICADO de los graficos de indicadores (v2.56): verde =
+     favorable, ambar = alerta, rojo = mal, gris = sin umbral o dato vencido.
+     Siempre acompanada de texto o ▲▼ (no depender solo del color). Un tema
+     claro solo tiene que redefinir estos tokens. */
+  --estado-verde: var(--positivo);
+  --estado-ambar: var(--accent);
+  --estado-rojo:  var(--negativo);
+  --estado-gris:  var(--text-secondary);
+  --linea-neutra: #c9d3dd;
 }
 
 * {
@@ -267,11 +277,11 @@ header {
    se reparten en menos columnas en vez de cortarse. */
 header .metricas {
   display: grid;
-  /* Patrimonio + 4 tarjetas (2026-10-30): columnas fijas, sin huerfanas. */
-  grid-template-columns: minmax(150px, 2fr) repeat(4, minmax(95px, 1fr));
-  grid-auto-rows: 1fr;
-  /* base: al lado del titulo solo si cada tarjeta tiene lugar; si no, fila propia */
-  flex: 1 1 960px;
+  /* v2.63 (2026-11-21): en el encabezado queda solo la tarjeta de Patrimonio,
+     al lado de la de PWOS y mas grande; riesgo, tasas y renta fija pasan al
+     panel "Herramientas de diagnostico". Debajo de ~960 px va a fila propia. */
+  grid-template-columns: 1fr;
+  flex: 1 1 520px;
   gap: 8px;
 }
 
@@ -286,7 +296,7 @@ header .metricas {
    visual que .macro-item (tarjeta con borde + fondo sutil) en vez del
    texto suelto centrado de antes, pero conservando el color de
    ganancia/perdida (.positivo/.negativo) que .macro-item no necesita. */
-header .metrica-grupo {
+:is(header, .diagnostico-grid) .metrica-grupo {
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -298,7 +308,7 @@ header .metrica-grupo {
   background: color-mix(in srgb, var(--surface) 60%, transparent);
 }
 
-header .metrica-label {
+:is(header, .diagnostico-grid) .metrica-label {
   color: var(--text-secondary);
   font-size: 10.5px;
   margin: 0 0 3px;
@@ -306,7 +316,7 @@ header .metrica-label {
   letter-spacing: 0.03em;
 }
 
-header .metrica-valor {
+:is(header, .diagnostico-grid) .metrica-valor {
   font-size: 18px;
   font-weight: 600;
   margin: 0;
@@ -315,11 +325,11 @@ header .metrica-valor {
   color: var(--accent);
 }
 
-header .metrica-valor.positivo {
+:is(header, .diagnostico-grid) .metrica-valor.positivo {
   color: var(--positivo);
 }
 
-header .metrica-valor.negativo {
+:is(header, .diagnostico-grid) .metrica-valor.negativo {
   color: var(--negativo);
 }
 
@@ -327,7 +337,7 @@ header .metrica-valor.negativo {
    Reserva 2 renglones en todas para que tengan el mismo alto aunque en
    anchos de laptop el texto corte; mas de 2 se recorta con "..." y el
    texto completo queda en el title (ver pintarMetrica en app.js). */
-header .metrica-detalle {
+:is(header, .diagnostico-grid) .metrica-detalle {
   font-size: 11.5px;
   font-weight: 500;
   line-height: 1.3;
@@ -351,25 +361,153 @@ header .metrica-principal .metrica-valor {
   color: var(--text-primary);
 }
 
-/* Angosto: patrimonio arriba a todo el ancho y las 4 tarjetas en una fila;
-   en celular, en 2x2. */
-@media (max-width: 900px) {
-  header .metricas {
-    grid-template-columns: repeat(4, 1fr);
-  }
+/* v2.63: variaciones del patrimonio (diaria, mensual, anual) e incluyen
+   aportes y retiros -- NO son rendimiento; el rendimiento es la linea de
+   ganancia/perdida de abajo (YTD y total, Modified Dietz). */
+.patrimonio-variaciones {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
 
-  header .metrica-principal {
-    grid-column: 1 / -1;
+.variaciones-titulo {
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  margin: 0 0 6px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.variaciones-titulo span {
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.variaciones-fila {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.variacion {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+}
+
+.var-label,
+.var-base {
+  color: var(--text-secondary);
+  font-size: 10.5px;
+}
+
+.var-usd {
+  font-size: 15px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.var-pct {
+  font-size: 12px;
+  font-weight: 500;
+  min-height: 1.2em;
+}
+
+.variacion.positivo .var-usd,
+.variacion.positivo .var-pct,
+.patrimonio-gp .gp-valor.positivo {
+  color: var(--positivo);
+}
+
+.variacion.negativo .var-usd,
+.variacion.negativo .var-pct,
+.patrimonio-gp .gp-valor.negativo {
+  color: var(--negativo);
+}
+
+.variaciones-nota {
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  margin: 4px 0 0;
+}
+
+.variaciones-nota:empty {
+  display: none;
+}
+
+.patrimonio-gp {
+  margin: 8px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.patrimonio-gp .gp-label {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-right: 4px;
+}
+
+.patrimonio-gp .gp-valor {
+  font-size: 14px;
+  margin-right: 4px;
+}
+
+/* Herramientas de diagnostico (v2.63): las tarjetas que antes estaban en el
+   encabezado, mismo estilo. En celular, una debajo de la otra. */
+.panel-diagnostico-standalone {
+  flex: 0 0 auto;
+}
+
+.diagnostico-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-auto-rows: 1fr;
+  gap: 8px;
+}
+
+@media (max-width: 1000px) {
+  .diagnostico-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-@media (max-width: 640px) {
-  header .metricas {
-    grid-template-columns: 1fr 1fr;
-  }
+/* Comisiones por broker (2026-11-23): las 4 vistas debajo de las tarjetas */
+.comisiones-detalle {
+  margin-top: 16px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
 
-  header .metrica-principal {
-    grid-column: 1 / -1;
+.comisiones-cabecera {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-bottom: 10px;
+}
+
+.comisiones-cabecera .metrica-label {
+  margin: 0;
+}
+
+.comisiones-contenido td small {
+  color: var(--text-secondary);
+}
+
+@media (max-width: 640px) {
+  .diagnostico-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 420px) {
+  .var-usd {
+    font-size: 13px;
   }
 }
 
@@ -1876,6 +2014,67 @@ header .metrica-principal .metrica-valor {
 .macro-anotacion-unidad {
   color: var(--text-secondary);
 }
+/* Dato vencido (v2.51): borde punteado y valor apagado; la marca dice cuantos
+   dias. Gris (no ambar ni rojo): no es una alerta del indicador, es del dato. */
+.macro-item-vencido {
+  border-style: dashed;
+}
+.macro-item-vencido .macro-item-valor {
+  color: var(--text-secondary);
+}
+.macro-item-vencido-marca,
+.macro-item-umbral-sin-evaluar {
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px dashed var(--text-secondary);
+  color: var(--text-secondary);
+  font-weight: 600;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.macro-item-umbral-sin-evaluar {
+  font-weight: 400;
+}
+.macro-vencidos {
+  grid-column: 1 / -1;
+  border: 1px dashed var(--text-secondary);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+/* Estado de la carga (v2.52): mismo gris punteado que el vencido; con alerta,
+   el borde se marca un poco mas (no ambar: el ambar es del umbral). */
+.macro-item-estado {
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px dashed var(--text-secondary);
+  color: var(--text-secondary);
+  vertical-align: middle;
+  display: inline-block;
+  line-height: 1.3;
+}
+.macro-item-estado-alerta {
+  border-style: solid;
+  font-weight: 600;
+}
+.macro-calendario-sub {
+  margin: 6px 0 2px;
+}
+.macro-vencidos-titulo {
+  margin: 0 0 4px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.macro-vencidos ul {
+  margin: 0;
+  padding-left: 18px;
+}
+.macro-vencidos a {
+  color: var(--text-primary);
+}
 .macro-item-valor .tesis-card-alerta {
   font-size: 9.5px;
   padding: 1px 5px;
@@ -2051,6 +2250,8 @@ header .metrica-principal .metrica-valor {
 .punto-rojo { background: var(--negativo); opacity: 1; }
 .punto-amarillo { background: var(--accent); opacity: 1; }
 .punto-verde { background: var(--positivo); opacity: 1; }
+/* Dato vencido (v2.51): conserva el tono pero apagado; no cuenta en la maquina. */
+.punto-color.punto-atenuado { opacity: 0.3; }
 
 /* Lineas de umbral y objetivo en el grafico de la tarjeta. */
 .macro-chart-umbral {
@@ -2072,6 +2273,81 @@ header .metrica-principal .metrica-valor {
   fill: var(--text-secondary);
   font-size: 9.5px;
 }
+
+/* ---- Color por significado (v2.56, ticket S6b) ---- */
+/* En los graficos de indicadores la linea es neutra: el color lo ponen las
+   zonas, las barras y el ultimo punto (el ambar de acento es "alerta"). */
+.macro-chart-indicador .macro-chart-linea { stroke: var(--linea-neutra); }
+.macro-chart-indicador .macro-chart-area { fill: var(--linea-neutra); opacity: 0.05; }
+.macro-chart-rojo {
+  stroke: var(--estado-rojo);
+  stroke-width: 1;
+  stroke-dasharray: 5 3;
+}
+.macro-zona-verde    { fill: var(--estado-verde); opacity: 0.08; }
+.macro-zona-amarilla { fill: var(--estado-ambar); opacity: 0.09; }
+.macro-zona-roja     { fill: var(--estado-rojo);  opacity: 0.11; }
+/* Color de estado para textos y puntos (fill para SVG, color para HTML). */
+.macro-estado-verde    { fill: var(--estado-verde); color: var(--estado-verde); }
+.macro-estado-neutro   { fill: var(--text-primary); color: var(--text-primary); }
+.macro-estado-amarillo { fill: var(--estado-ambar); color: var(--estado-ambar); }
+.macro-estado-rojo     { fill: var(--estado-rojo);  color: var(--estado-rojo); }
+.macro-estado-gris     { fill: var(--estado-gris);  color: var(--estado-gris); }
+.macro-chart-punto.macro-estado-verde,
+.macro-chart-punto.macro-estado-neutro,
+.macro-chart-punto.macro-estado-amarillo,
+.macro-chart-punto.macro-estado-rojo,
+.macro-chart-punto.macro-estado-gris { stroke: var(--bg); stroke-width: 1.5; }
+.macro-chart-ultimo-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  paint-order: stroke;
+  stroke: var(--bg);
+  stroke-width: 3px;
+}
+/* Barras con signo: un path por color, trazos verticales (stroke-width = ancho). */
+.macro-barra-favorable    { stroke: var(--estado-verde); fill: none; }
+.macro-barra-desfavorable { stroke: var(--estado-rojo);  fill: none; }
+.macro-barra-cero         { stroke: var(--estado-gris);  fill: none; }
+.macro-chart-cero {
+  stroke: var(--text-primary);
+  stroke-width: 1;
+  opacity: 0.6;
+}
+.macro-chart-leyenda {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+/* Tramo de los ultimos 3 meses con el umbral de velocidad cruzado. */
+.macro-chart-tramo-fondo { fill: var(--estado-ambar); opacity: 0.07; }
+.macro-chart-tramo {
+  fill: none;
+  stroke: var(--estado-ambar);
+  stroke-width: 2.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.macro-chart-tramo-label {
+  fill: var(--estado-ambar);
+  font-size: 9.5px;
+}
+/* Leyenda unica de colores (v2.57) y marca de objetivo cumplido (no cambia el color). */
+.macro-leyenda {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  margin: 4px 0 0;
+}
+.macro-item-objetivo {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--estado-verde);
+  border: 1px solid var(--estado-verde);
+  border-radius: 10px;
+  padding: 1px 6px;
+  vertical-align: middle;
+}
+/* Dato vencido: todo en gris; la marca "dato vencido" va escrita en el grafico. */
+.macro-chart-apagado { filter: grayscale(1); opacity: 0.55; }
 
 /* "Tenencias por categoria" y "Sensibilidad a tasas por categoria"
    (2026-09-11 las puso lado a lado; 2026-09-12: una
@@ -3483,4 +3759,152 @@ body.modo-demo [data-campo] {
    cortarse, como el resto de las tablas. */
 #rendimiento-tabla {
   overflow-x: auto;
+}
+
+/* v2.62 -- Linea de tiempo de la cartera (primer panel del Dashboard).
+   Una fila por evento: fecha, icono del tipo, titulo, resumen, estado y
+   link a la nota del vault. Estado con los colores del semaforo; la
+   version reemplazada va tachada. ---- */
+.lt-ultimo {
+  color: var(--text-primary);
+}
+
+.lt-ultimo strong {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+#lt-form[hidden] {
+  display: none;
+}
+
+.lt-form-ancho {
+  flex: 1 1 320px;
+}
+
+.lt-lista {
+  display: flex;
+  flex-direction: column;
+}
+
+.lt-evento {
+  display: grid;
+  grid-template-columns: 78px 26px 1fr;
+  gap: 4px 10px;
+  padding: 9px 0;
+  border-top: 1px solid var(--border);
+}
+
+.lt-evento:first-child {
+  border-top: none;
+}
+
+.lt-fecha {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  padding-top: 1px;
+}
+
+.lt-icono {
+  font-size: 15px;
+  line-height: 1.2;
+}
+
+.lt-cuerpo {
+  min-width: 0;
+}
+
+.lt-cabecera {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+
+.lt-titulo {
+  color: var(--text-primary);
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.lt-ref {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.lt-resumen {
+  margin: 3px 0 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: pre-line;
+}
+
+.lt-pie {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.lt-pie a {
+  color: var(--series-3);
+  text-decoration: none;
+}
+
+.lt-pie a:hover {
+  text-decoration: underline;
+}
+
+.lt-estado {
+  display: inline-block;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  font-size: 11px;
+  line-height: 17px;
+  white-space: nowrap;
+}
+
+.lt-estado-vigente        { color: var(--estado-verde); }
+.lt-estado-en_observacion { color: var(--estado-ambar); }
+.lt-estado-rota           { color: var(--estado-rojo); }
+.lt-estado-cerrada        { color: var(--estado-gris); }
+.lt-estado-reemplazada    { color: var(--estado-gris); text-decoration: line-through; }
+
+.lt-evento.lt-vieja {
+  opacity: 0.6;
+}
+
+.lt-evento.lt-vieja .lt-titulo {
+  text-decoration: line-through;
+}
+
+.lt-filtros {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin: 8px 0 4px;
+}
+
+.lt-check {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+body.modo-demo #lt-nuevo-btn {
+  display: none;
+}
+
+@media (max-width: 600px) {
+  .lt-evento {
+    grid-template-columns: 26px 1fr;
+  }
+  .lt-fecha {
+    grid-column: 1 / -1;
+  }
 }

@@ -566,6 +566,61 @@ function renderPatrimonioTotal(resumen) {
   pintarMetrica("patrimonio-total", fmtUSD(resumen.patrimonio_total), detalle, null);
 }
 
+// Variaciones del patrimonio (v2.63): patrimonio de /api/resumen contra la
+// serie diaria (/api/variacion-patrimonio: dia anterior, mismo dia del mes y
+// del ano anterior). Sin base -> "—" (no se interpola). Incluyen aportes y
+// retiros: NO son rendimiento (eso es la linea de ganancia/perdida).
+let variacionBases = null;
+
+function pintarVariacion(id, actual, base) {
+  const el = document.getElementById(id);
+  const usdEl = el.querySelector(".var-usd");
+  const pctEl = el.querySelector(".var-pct");
+  const baseEl = el.querySelector(".var-base");
+  el.classList.remove("positivo", "negativo");
+  if (!base || !base.patrimonio_neto_usd || actual == null) {
+    usdEl.textContent = "—";
+    pctEl.textContent = "";
+    baseEl.textContent = "sin base";
+    el.title = "Sin patrimonio guardado para la fecha de comparación (la serie diaria arranca el "
+      + `${variacionBases?.serie?.desde ? fechaCorta(variacionBases.serie.desde) : "—"}).`;
+    return;
+  }
+  const usd = actual - base.patrimonio_neto_usd;
+  const pct = usd / base.patrimonio_neto_usd * 100;
+  const redondeado = Math.round(usd * 100) / 100;
+  if (redondeado > 0) el.classList.add("positivo");
+  if (redondeado < 0) el.classList.add("negativo");
+  usdEl.textContent = `${redondeado > 0 ? "+" : ""}${fmtUSD(redondeado)}`;
+  pctEl.textContent = fmtPct(Math.round(pct * 100) / 100);
+  baseEl.textContent = `vs. ${fechaCorta(base.fecha)}`;
+  el.title = `Contra el ${fechaCorta(base.fecha)}: ${fmtUSD(base.patrimonio_neto_usd)} `
+    + `(activos ${fmtUSD(base.patrimonio_bruto_usd)} − deudas ${fmtUSD(base.deudas_usd)})`
+    + (base.fecha !== base.objetivo ? `. Sin dato del ${fechaCorta(base.objetivo)}: se usa el anterior más cercano.` : ".");
+}
+
+function renderVariacionesPatrimonio(resumen) {
+  if (!variacionBases) return;
+  const actual = resumen ? resumen.patrimonio_total : null;
+  pintarVariacion("var-diaria", actual, variacionBases.diaria);
+  pintarVariacion("var-mensual", actual, variacionBases.mensual);
+  pintarVariacion("var-anual", actual, variacionBases.anual);
+}
+
+// Aislado: si falla, quedan los "—" y un aviso; el resto del Dashboard sigue.
+async function cargarVariacionesPatrimonio(resumen) {
+  const nota = document.getElementById("variaciones-nota");
+  try {
+    const r = await fetch("/api/variacion-patrimonio");
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    variacionBases = await r.json();
+    nota.textContent = "";
+    renderVariacionesPatrimonio(resumen);
+  } catch (err) {
+    nota.textContent = `No se pudieron cargar las variaciones: ${err.message}`;
+  }
+}
+
 // Total de activos y deudas de /api/resumen (2026-10-30): la UNICA fuente del
 // total de activos, para el header y para el centro de la dona (la raiz del
 // arbol de composicion suma hojas redondeadas y difiere en centavos).
@@ -1361,7 +1416,11 @@ function renderRendimientoPanel(tramos) {
   // El provisorio llega aparte y despues: si falla o no hay, lo firme ya esta dibujado.
   fetch("/api/rendimiento-provisorio")
     .then((r) => (r.ok ? r.json() : null))
-    .then((prov) => { if (prov && prov.rendimiento_pct !== null) renderRendimientoTodo(tramos, prov); })
+    .then((prov) => {
+      if (prov && prov.rendimiento_pct !== null) renderRendimientoTodo(tramos, prov);
+      // Sin provisorio, decirlo: antes desaparecia en silencio (noviembre 2026, foto en domingo).
+      else if (prov && prov.motivo) nota.textContent += ` Mes en curso sin provisorio: ${prov.motivo}.`;
+    })
     .catch(() => {});
   const nota = document.getElementById("rendimiento-nota");
   nota.textContent =
@@ -4181,16 +4240,55 @@ function unidadDeltaIndicador(ind) {
   return ind.unidad === "%" ? "pp" : ind.unidad;
 }
 
+// Color por significado (v2.56, ticket S6b). Opciones nuevas, todas opcionales
+// (el comparador de ratio de bonos no las usa y se dibuja igual que antes):
+//   zonas:     { direccion, umbral, rojo } -> bandas de fondo: sin cruzar (verde
+//              suave), pasado el umbral (ambar suave), pasado el rojo (rojo suave).
+//              La direccion manda: 'mayor_que' = mas alto es peor (riesgo pais);
+//              'menor_que' = al reves.
+//   estado:    color del indicador (verde/amarillo/rojo/gris, estado_indicador):
+//              color del ultimo punto, con el valor y el estado escritos.
+//   objetivo:  objetivo cumplido -> "✓ objetivo" junto al ultimo valor.
+//   porVelocidad: el color lo pone el Δ3m (se escribe "(Δ3m)").
+//   tramoDesde: fecha desde la que se resalta el tramo (Δ3m cruzado).
+//   apagado:   dato vencido -> todo en gris, con la marca escrita.
+//   barras:    'positivo' | 'negativo' -> flujo con signo en barras; el lado
+//              favorable en verde (▲), el otro en rojo (▼), los 0 en gris.
+const ESTADO_TEXTO = { verde: "sin alerta", amarillo: "amarillo", rojo: "rojo" };
+const GRAVEDAD_COLOR = { verde: 1, amarillo: 2, rojo: 3 };
+
+function _bandasZonas(z, y, padL, plotW, padT, plotH) {
+  if (!z || z.umbral == null) return "";
+  const arriba = z.direccion === "mayor_que";     // lo malo esta arriba
+  const yTop = padT, yBot = padT + plotH;
+  const clamp = (v) => Math.min(Math.max(v, yTop), yBot);
+  const banda = (desdeV, hastaV, clase) => {
+    // desdeV/hastaV: valores (null = borde del grafico en esa direccion)
+    const y1 = desdeV == null ? (arriba ? yBot : yTop) : clamp(y(desdeV));
+    const y2 = hastaV == null ? (arriba ? yTop : yBot) : clamp(y(hastaV));
+    const yA = Math.min(y1, y2), alto = Math.abs(y2 - y1);
+    return alto > 0 ? `<rect class="${clase}" x="${padL}" y="${yA.toFixed(1)}" width="${plotW}" height="${alto.toFixed(1)}"></rect>` : "";
+  };
+  // Regla unica (v2.57, indicadores_macro.estado_indicador): sin cruzar el umbral
+  // es verde (sin alerta); el objetivo es solo una linea, no una zona.
+  let out = banda(null, z.umbral, "macro-zona-verde");
+  out += banda(z.umbral, z.rojo != null ? z.rojo : null, "macro-zona-amarilla");
+  if (z.rojo != null) out += banda(z.rojo, null, "macro-zona-roja");
+  return out;
+}
+
 function renderMiniLineChart(svgEl, puntos, opciones) {
   if (!puntos.length) {
     svgEl.innerHTML = "";
     return;
   }
-  const { sufijo = "", decimales = 1, promedio = false, lineasRef = [] } = opciones;
+  const {
+    sufijo = "", decimales = 1, promedio = false, lineasRef = [],
+    zonas = null, estado = null, tramoDesde = null, tramoTexto = "", apagado = false, barras = null,
+    objetivo = false, porVelocidad = false,
+  } = opciones;
   const W = 800, H = 140;
-  const padL = 50, padR = 12, padT = 12, padB = 22;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
+  const padR = 12, padT = 12, padB = 22;
 
   const dias = puntos.map((p) => new Date(p.fecha + "T00:00:00").getTime());
   const diaMin = Math.min(...dias), diaMax = Math.max(...dias);
@@ -4199,11 +4297,19 @@ function renderMiniLineChart(svgEl, puntos, opciones) {
   const valores = puntos.map((p) => p.valor);
   // Las lineas de referencia (umbral/objetivo, Epica 21) entran en la
   // escala: si no, un umbral lejos del rango de la serie quedaria afuera.
-  const conRef = valores.concat(lineasRef.map((l) => l.valor));
+  // En barras, el cero tambien (la base de las barras).
+  const conRef = valores.concat(lineasRef.map((l) => l.valor), barras ? [0] : []);
   let vMin = Math.min(...conRef), vMax = Math.max(...conRef);
   if (vMin === vMax) { vMin -= 1; vMax += 1; }
   const margen = (vMax - vMin) * 0.12;
   vMin -= margen; vMax += margen;
+  const fmt = (v) => v.toLocaleString("es-AR", { maximumFractionDigits: decimales }) + sufijo;
+  // Margen izquierdo segun el largo de las etiquetas del eje (v2.56): con 50 fijos,
+  // "−7.739 MUSD" quedaba cortado.
+  const largoEje = Math.max(fmt(vMax).length, fmt(vMin).length);
+  const padL = Math.max(50, Math.round(10 + largoEje * 5.4));
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
 
   const x = (fecha) => padL + ((new Date(fecha + "T00:00:00").getTime() - diaMin) / spanDias) * plotW;
   const y = (v) => padT + plotH - ((v - vMin) / (vMax - vMin)) * plotH;
@@ -4211,8 +4317,6 @@ function renderMiniLineChart(svgEl, puntos, opciones) {
   const linePath = puntos.map((p, i) => `${i === 0 ? "M" : "L"} ${x(p.fecha).toFixed(1)} ${y(p.valor).toFixed(1)}`).join(" ");
   const areaPath = `${linePath} L ${x(puntos[puntos.length - 1].fecha).toFixed(1)} ${(padT + plotH).toFixed(1)} `
     + `L ${x(puntos[0].fecha).toFixed(1)} ${(padT + plotH).toFixed(1)} Z`;
-
-  const fmt = (v) => v.toLocaleString("es-AR", { maximumFractionDigits: decimales }) + sufijo;
 
   // Linea de promedio opcional (2026-09-14, pedido del usuario para el
   // comparador de ratio de bonos) -- generico via `opciones.promedio`,
@@ -4233,9 +4337,13 @@ function renderMiniLineChart(svgEl, puntos, opciones) {
   // valores cercanos, en el mismo lado se pisaban.
   const lineasReferencia = lineasRef.map((l, i) => {
     const yRef = y(l.valor);
-    const posicion = l.posicion || (i % 2 === 0 ? "derecha" : "izquierda");
+    // Con zonas (graficos de indicadores, v2.56) las etiquetas van a la izquierda,
+    // escalonadas (umbral, rojo y objetivo suelen estar cerca), y la derecha queda
+    // para el valor del ultimo punto. Sin zonas, como siempre: alternadas.
+    const posicion = l.posicion || (zonas || estado || barras ? "escalonada" : (i % 2 === 0 ? "derecha" : "izquierda"));
     const [xLabel, anchor] = posicion === "derecha" ? [padL + plotW - 3, "end"]
-      : posicion === "centro" ? [padL + plotW / 2, "middle"] : [padL + 3, "start"];
+      : posicion === "centro" ? [padL + plotW / 2, "middle"]
+      : posicion === "escalonada" ? [padL + 3 + i * plotW * 0.13, "start"] : [padL + 3, "start"];
     return `
       <line class="${l.clase}" x1="${padL.toFixed(1)}" y1="${yRef.toFixed(1)}" x2="${(padL + plotW).toFixed(1)}" y2="${yRef.toFixed(1)}"></line>
       <text class="macro-chart-ref-label" x="${xLabel.toFixed(1)}" y="${(yRef - 3).toFixed(1)}" text-anchor="${anchor}">${l.etiqueta} ${fmt(l.valor)}</text>
@@ -4256,14 +4364,78 @@ function renderMiniLineChart(svgEl, puntos, opciones) {
   }).join("");
 
   const ultimo = puntos[puntos.length - 1];
+  const xU = x(ultimo.fecha), yU = y(ultimo.valor);
+
+  // Tramo resaltado (Δ3m cruzado): fondo suave desde la fecha de referencia y la
+  // linea mas gruesa en ese tramo.
+  let tramo = "";
+  if (tramoDesde && !barras) {
+    const enTramo = puntos.filter((p) => p.fecha >= tramoDesde);
+    if (enTramo.length) {
+      const xT = Math.max(x(tramoDesde), padL);
+      const path = enTramo.map((p, i) => `${i === 0 ? "M" : "L"} ${x(p.fecha).toFixed(1)} ${y(p.valor).toFixed(1)}`).join(" ");
+      tramo = `
+        <rect class="macro-chart-tramo-fondo" x="${xT.toFixed(1)}" y="${padT}" width="${(padL + plotW - xT).toFixed(1)}" height="${plotH}"></rect>
+        <text class="macro-chart-tramo-label" x="${(xT - 3).toFixed(1)}" y="${(padT + plotH - 4).toFixed(1)}" text-anchor="end">⚡ ${tramoTexto}</text>
+        <path class="macro-chart-tramo" d="${path}"></path>`;
+    }
+  }
+
+  // Barras con signo (flujos): verde/rojo segun el lado favorable, 0 en gris.
+  // Un path por color con trazos verticales (miles de barras sin un <rect> cada una).
+  let cuerpo;
+  if (barras) {
+    const y0 = y(0);
+    const anchoBarra = Math.max(Math.min((plotW / puntos.length) * 0.8, 14), 0.6);
+    const trazos = { favorable: [], desfavorable: [], cero: [] };
+    puntos.forEach((p) => {
+      const xp = x(p.fecha).toFixed(1);
+      if (p.valor === 0) {
+        trazos.cero.push(`M ${xp} ${(y0 - 3).toFixed(1)} V ${(y0 + 3).toFixed(1)}`);
+        return;
+      }
+      const favorable = barras === "negativo" ? p.valor < 0 : p.valor > 0;
+      trazos[favorable ? "favorable" : "desfavorable"].push(`M ${xp} ${y0.toFixed(1)} V ${y(p.valor).toFixed(1)}`);
+    });
+    cuerpo = `
+      <line class="macro-chart-cero" x1="${padL}" y1="${y0.toFixed(1)}" x2="${padL + plotW}" y2="${y0.toFixed(1)}"></line>
+      <path class="macro-barra-favorable" style="stroke-width:${anchoBarra.toFixed(2)}" d="${trazos.favorable.join(" ")}"></path>
+      <path class="macro-barra-desfavorable" style="stroke-width:${anchoBarra.toFixed(2)}" d="${trazos.desfavorable.join(" ")}"></path>
+      <path class="macro-barra-cero" style="stroke-width:${Math.max(anchoBarra, 1.2).toFixed(2)}" d="${trazos.cero.join(" ")}"></path>`;
+  } else {
+    cuerpo = `
+      <path class="macro-chart-area" d="${areaPath}"></path>
+      <path class="macro-chart-linea" d="${linePath}"></path>`;
+  }
+
+  // Ultimo punto: color de su zona y el valor escrito al lado, con la zona en
+  // texto (o ▲/▼ en barras): no depender solo del color.
+  let claseEstado = estado ? `macro-estado-${estado}` : "";
+  let textoUltimo = "";
+  if (barras) {
+    const favorable = barras === "negativo" ? ultimo.valor < 0 : ultimo.valor > 0;
+    claseEstado = ultimo.valor === 0 ? "macro-estado-gris" : (favorable ? "macro-estado-verde" : "macro-estado-rojo");
+    textoUltimo = `${ultimo.valor > 0 ? "▲ " : ultimo.valor < 0 ? "▼ " : ""}${fmt(ultimo.valor)}`;
+  } else if (estado) {
+    textoUltimo = `${fmt(ultimo.valor)}${ESTADO_TEXTO[estado] ? ` · ${ESTADO_TEXTO[estado]}${porVelocidad ? " (Δ3m)" : ""}` : ""}`;
+  }
+  if (objetivo && !apagado) textoUltimo += " · ✓ objetivo";
+  if (apagado) textoUltimo = `${fmt(ultimo.valor)} · dato vencido`;
+  const etiquetaUltimo = textoUltimo
+    ? `<text class="macro-chart-ultimo-label ${claseEstado}" x="${(xU - 7).toFixed(1)}" y="${(yU < padT + 14 ? yU + 13 : yU - 7).toFixed(1)}" text-anchor="end">${textoUltimo}</text>`
+    : "";
+
+  svgEl.classList.toggle("macro-chart-apagado", !!apagado);
   svgEl.innerHTML = `
+    ${barras ? "" : _bandasZonas(zonas, y, padL, plotW, padT, plotH)}
     <text class="macro-chart-eje-label" x="${(padL - 6).toFixed(1)}" y="${(padT + 4).toFixed(1)}" text-anchor="end">${fmt(vMax)}</text>
     <text class="macro-chart-eje-label" x="${(padL - 6).toFixed(1)}" y="${(padT + plotH).toFixed(1)}" text-anchor="end">${fmt(vMin)}</text>
-    <path class="macro-chart-area" d="${areaPath}"></path>
     ${lineaPromedio}
     ${lineasReferencia}
-    <path class="macro-chart-linea" d="${linePath}"></path>
-    <circle class="macro-chart-punto" cx="${x(ultimo.fecha).toFixed(1)}" cy="${y(ultimo.valor).toFixed(1)}" r="3"></circle>
+    ${cuerpo}
+    ${tramo}
+    <circle class="macro-chart-punto ${claseEstado}" cx="${xU.toFixed(1)}" cy="${yU.toFixed(1)}" r="${claseEstado ? 4 : 3}"></circle>
+    ${etiquetaUltimo}
     ${labelsEjeX}
   `;
 }
@@ -4312,12 +4484,18 @@ async function cargarYRenderizarHistorico(id) {
     ? ""
     : `<button type="button" class="macro-chart-rango-btn" data-hist-id="${id}">${modoCompleto ? "Ver últimos 10 años" : "Ver todo el historial"}</button>`;
 
+  // Barras (flujos con signo, v2.56): leyenda escrita, para no depender del color.
+  const barras = ind.grafico === "barras_positivo" ? "positivo" : ind.grafico === "barras_negativo" ? "negativo" : null;
+  const leyenda = barras
+    ? `<span class="macro-chart-leyenda"><span class="macro-estado-verde">▲ ${barras === "positivo" ? "positivo" : "negativo"} (favorable)</span> · <span class="macro-estado-rojo">▼ ${barras === "positivo" ? "negativo" : "positivo"} (desfavorable)</span> · <span class="macro-estado-gris">| 0</span></span>`
+    : "";
   chartEl.innerHTML = `
     <div class="macro-chart-header">
       <span class="macro-chart-rango">${rangoLabel}</span>
+      ${leyenda}
       ${toggleRangoBtn}
     </div>
-    <svg class="macro-chart-svg" viewBox="0 0 800 140" preserveAspectRatio="none"></svg>
+    <svg class="macro-chart-svg macro-chart-indicador" viewBox="0 0 800 140" preserveAspectRatio="none"></svg>
   `;
   if (!puntos.length) {
     chartEl.querySelector(".macro-chart-header").insertAdjacentHTML(
@@ -4327,12 +4505,24 @@ async function cargarYRenderizarHistorico(id) {
   }
   const a = ind.anotacion || {};
   const lineasRef = [];
-  if (a.umbral_valor != null) lineasRef.push({ valor: a.umbral_valor, clase: "macro-chart-umbral", etiqueta: "umbral" });
+  // Etiquetas por significado (v2.56): el umbral es el amarillo; el rojo, su segundo escalon.
+  if (a.umbral_valor != null) lineasRef.push({ valor: a.umbral_valor, clase: "macro-chart-umbral", etiqueta: "amarillo" });
+  if (a.rojo_valor != null) lineasRef.push({ valor: a.rojo_valor, clase: "macro-chart-rojo", etiqueta: "rojo" });
   if (a.objetivo_valor != null) lineasRef.push({ valor: a.objetivo_valor, clase: "macro-chart-objetivo", etiqueta: "objetivo" });
   // Mediana de 10 anios (Tanda 4): contexto, no decide colores.
   if (ind.mediana_10a != null) lineasRef.push({ valor: ind.mediana_10a, clase: "macro-chart-mediana", etiqueta: "mediana 10a", posicion: "centro" });
+  const zonas = a.umbral_valor != null
+    ? { direccion: a.umbral_direccion, umbral: a.umbral_valor, rojo: a.rojo_valor, objetivo: a.objetivo_valor }
+    : null;
+  // Tramo de los ultimos 3 meses si el umbral de velocidad esta cruzado.
+  const tramoDesde = ind.umbral_d3m_cruzado && ind.fecha_ref_3m ? ind.fecha_ref_3m : null;
   renderMiniLineChart(chartEl.querySelector(".macro-chart-svg"), puntos, {
     decimales: ind.decimales, sufijo: SUFIJO_UNIDAD[ind.unidad] || "", lineasRef,
+    // Un solo color (estado_indicador, v2.57): el mismo del punto del semaforo.
+    zonas, estado: ind.color, apagado: ind.dato_vencido, barras,
+    objetivo: ind.objetivo_cumplido,
+    porVelocidad: !!ind.color_velocidad && (GRAVEDAD_COLOR[ind.color_velocidad] || 0) > (GRAVEDAD_COLOR[ind.color_nivel] || 0),
+    tramoDesde, tramoTexto: tramoDesde ? `Δ3m ${fmtDeltaIndicador(ind.delta_3m, ind)}` : "",
   });
 }
 
@@ -4373,6 +4563,13 @@ function _detalleIndicador(ind) {
   if (ind.id === "compras_bcra") {
     return `últimas 20 ruedas: ${fmtDeltaIndicador(d.acumulado_20_ruedas, ind)} (desde ${fechaCorta(d.desde)})`;
   }
+  if (ind.id === "compras_bcra_20r") {
+    // Cuantas ruedas tienen dato; los 0 suman 0 (puede que no haya comprado), los no publicados no suman.
+    const partes = [`${d.con_dato} de ${d.ruedas} ruedas con dato, desde ${fechaCorta(d.desde)}`];
+    if (d.ceros.length) partes.push(`${d.ceros.length} en 0 (${d.ceros.map(_diaMes).join(", ")}): puede que el BCRA no haya comprado`);
+    if (d.faltantes.length) partes.push(`sin publicar: ${d.faltantes.map(_diaMes).join(", ")} (no suman)`);
+    return partes.join(" · ");
+  }
   return "";
 }
 
@@ -4380,9 +4577,9 @@ function _anotacionResumen(ind) {
   const a = ind.anotacion;
   if (!a) return "";
   const partes = [];
-  if (a.umbral_valor != null) {
-    partes.push(`umbral ${a.umbral_direccion === "mayor_que" ? "&gt;" : "&lt;"} ${fmtValorIndicador(a.umbral_valor, ind)}`);
-  }
+  const op = a.umbral_direccion === "mayor_que" ? (a.umbral_inclusivo ? "≥" : "&gt;") : (a.umbral_inclusivo ? "≤" : "&lt;");
+  if (a.umbral_valor != null) partes.push(`umbral ${op} ${fmtValorIndicador(a.umbral_valor, ind)}`);
+  if (a.rojo_valor != null) partes.push(`rojo ${op} ${fmtValorIndicador(a.rojo_valor, ind)}`);
   if (a.objetivo_valor != null) partes.push(`objetivo ${fmtValorIndicador(a.objetivo_valor, ind)}`);
   return (partes.length ? `<p class="macro-item-anotacion">${partes.join(" · ")}</p>` : "")
     + (a.nota ? `<p class="macro-item-nota">${escapeAttr(a.nota)}</p>` : "");
@@ -4404,6 +4601,13 @@ function _formAnotacion(ind) {
         </select>
         <input type="number" step="any" name="umbral_valor" placeholder="valor (${escapeAttr(ind.unidad)})" value="${val(a.umbral_valor)}" />
       </label>
+      <label class="macro-anotacion-campo" title="Segundo escalón del umbral, en el mismo sentido (ej. umbral &gt; 650, rojo &gt; 800). Pinta la zona roja del gráfico.">Rojo
+        <input type="number" step="any" name="rojo_valor" placeholder="más allá del umbral (${escapeAttr(ind.unidad)})" value="${val(a.rojo_valor)}" />
+        <span class="macro-anotacion-unidad">mismo sentido que el umbral</span>
+      </label>
+      <label class="macro-anotacion-campo" title="El valor exacto del umbral (o del rojo) también lo cruza: ≥ / ≤ en vez de &gt; / &lt;. Para datos de un decimal (ej. inflación 2,0%).">
+        <span><input type="checkbox" name="umbral_inclusivo" ${a.umbral_inclusivo ? "checked" : ""} /> Inclusivo (≥ / ≤)</span>
+      </label>
       <label class="macro-anotacion-campo" title="Se compara contra el Δ3m de la tarjeta, en ${escapeAttr(unidadD3m)}">Umbral de velocidad (Δ3m)
         <select name="umbral_d3m_direccion">
           <option value="">sin umbral</option>
@@ -4411,6 +4615,10 @@ function _formAnotacion(ind) {
           <option value="menor_que" ${selD3m("menor_que")}>&lt; menor que</option>
         </select>
         <input type="number" step="any" name="umbral_d3m_valor" placeholder="Δ3m en ${escapeAttr(unidadD3m)}" value="${val(a.umbral_d3m_valor)}" />
+        <span class="macro-anotacion-unidad">Δ3m en ${escapeAttr(unidadD3m)}</span>
+      </label>
+      <label class="macro-anotacion-campo" title="Segundo escalón del umbral de velocidad, mismo sentido y unidad (ej. umbral Δ3m &gt; +1, rojo &gt; +2).">Rojo de velocidad
+        <input type="number" step="any" name="rojo_d3m_valor" placeholder="Δ3m más allá del umbral" value="${val(a.rojo_d3m_valor)}" />
         <span class="macro-anotacion-unidad">Δ3m en ${escapeAttr(unidadD3m)}</span>
       </label>
       <label class="macro-anotacion-campo">Objetivo
@@ -4444,7 +4652,8 @@ function _umbralD3mTexto(ind) {
   const a = ind.anotacion;
   if (!a || a.umbral_d3m_valor == null) return "";
   const op = a.umbral_d3m_direccion === "mayor_que" ? "&gt;" : "&lt;";
-  return ` <span class="macro-item-umbral-d3m">(umbral ${op} ${fmtDeltaIndicador(a.umbral_d3m_valor, ind)})</span>`;
+  const rojo = a.rojo_d3m_valor != null ? `, rojo ${op} ${fmtDeltaIndicador(a.rojo_d3m_valor, ind)}` : "";
+  return ` <span class="macro-item-umbral-d3m">(umbral ${op} ${fmtDeltaIndicador(a.umbral_d3m_valor, ind)}${rojo})</span>`;
 }
 
 // Un badge por cada umbral cruzado: ⚠️ nivel, ⚡ velocidad (los dos si
@@ -4455,6 +4664,125 @@ function _badgesUmbral(ind) {
   if (ind.umbral_nivel_cruzado) b.push(`<span class="tesis-card-alerta" title="El valor cruzó el umbral de nivel">⚠️ nivel</span>`);
   if (ind.umbral_d3m_cruzado) b.push(`<span class="tesis-card-alerta" title="El Δ3m cruzó el umbral de velocidad">⚡ velocidad</span>`);
   return b.length ? ` ${b.join(" ")}` : "";
+}
+
+// Dato vencido (v2.51): el ultimo dato es mas viejo de lo esperado para su
+// frecuencia (dias contados desde el fin de su periodo, ver
+// indicadores_macro.vencimiento). Los umbrales no se evaluan: ni ⚠️ ni ⚡,
+// y el punto del semaforo se atenua (no cuenta en la maquina economica).
+function _diasTexto(n) {
+  return `${n} ${n === 1 ? "día" : "días"}`;
+}
+
+function _marcaVencido(ind) {
+  if (!ind.dato_vencido) return "";
+  const a = ind.anotacion;
+  const conUmbral = a && (a.umbral_valor != null || a.umbral_d3m_valor != null);
+  const conViejo = ind.umbral_cruzado_dato_vencido
+    ? " Con este dato viejo el umbral estaría cruzado." : "";
+  const titulo = `Último dato: ${_fechaDato(ind)}. ${_diasTexto(ind.dias_sin_dato)} desde el fin de su período; `
+    + `lo esperado para este indicador es hasta ${_diasTexto(ind.max_dias_sin_dato)}. `
+    + `Con un dato vencido los umbrales no se evalúan.${conViejo}`;
+  return ` <span class="macro-item-vencido-marca" title="${escapeAttr(titulo)}">dato vencido · ${_diasTexto(ind.dias_sin_dato)}</span>`
+    + (conUmbral ? ` <span class="macro-item-umbral-sin-evaluar">umbral sin evaluar</span>` : "");
+}
+
+// Ultima y proxima actualizacion (v2.52, ver cargas_macro.py). Las horas
+// vienen en hora argentina ("YYYY-MM-DD HH:MM"); "~" = proxima estimada.
+const ESTADO_ACTUALIZACION_TEXTO = {
+  error_descarga: "último intento con error",
+  sin_intentos: "sin intentos de carga",
+  sin_dato_nuevo: "sin dato nuevo",
+  manual: "carga manual",
+};
+
+function _diaMes(iso) {
+  return iso ? `${iso.slice(8, 10)}-${iso.slice(5, 7)}` : "";
+}
+
+function _diaMesHora(ts) {
+  return ts ? `${_diaMes(ts)} ${ts.slice(11, 16)}` : "";
+}
+
+function _proximaTexto(i) {
+  if (!i.proxima_actualizacion) return "";
+  const tilde = i.proxima_tipo === "estimada" ? "~" : "";
+  // En las diarias el periodo es un dia: repetiria la fecha.
+  const periodo = i.proxima_periodo && i.frecuencia !== "diaria" ? ` (${escapeAttr(i.proxima_periodo)})` : "";
+  return `${tilde}${_diaMes(i.proxima_actualizacion)}${periodo}`;
+}
+
+function _lineaActualizacion(ind) {
+  if (ind.valor == null) return `<p class="macro-item-fecha">sin datos todavía</p>`;
+  const partes = [`Dato: ${_fechaDato(ind)}`];
+  if (ind.ultima_actualizacion) {
+    const rev = ind.ultima_revision ? `Última revisión de un valor viejo: ${_diaMesHora(ind.ultima_revision)}` : "Cuando entró el período más reciente";
+    partes.push(`<span title="${escapeAttr(rev)}">Actualizado: ${_diaMesHora(ind.ultima_actualizacion)}</span>`);
+  }
+  if (ind.proxima_actualizacion) {
+    const titulo = ind.proxima_tipo === "calendario"
+      ? `Según el calendario de publicaciones (${ind.proxima_fuente || "fuente oficial"})`
+      : "Estimada: fin del período siguiente + el rezago habitual de la fuente";
+    partes.push(`<span title="${escapeAttr(titulo)}">Próximo: ${_proximaTexto(ind)}</span>`);
+  }
+  return `<p class="macro-item-fecha">${partes.join(" · ")}</p>`;
+}
+
+// Estado de la carga junto a la marca de vencido: "⚠ dato vencido · 20 días ·
+// último intento con error: ...". Un camino con error que no cambia el estado
+// (otro camino si trajo el dato) se avisa igual, chico.
+function _marcaEstado(ind) {
+  const est = ind.estado_actualizacion;
+  const conEstado = est && ESTADO_ACTUALIZACION_TEXTO[est];
+  const caminos = (ind.caminos_con_error || []).length && est !== "error_descarga"
+    ? ` <span class="macro-item-estado" title="${escapeAttr((ind.caminos || []).filter((c) => !c.ok).map((c) => `${c.origen}: ${c.error || "sin detalle"} (${_diaMesHora(c.ultimo_intento)})`).join(" | "))}">camino con error: ${escapeAttr(ind.caminos_con_error.join(", "))}</span>`
+    : "";
+  if (!conEstado) return caminos;
+  let texto = conEstado;
+  if (est === "error_descarga" && ind.ultimo_error) texto += `: ${ind.ultimo_error.length > 80 ? ind.ultimo_error.slice(0, 80) + "…" : ind.ultimo_error}`;
+  if (est === "sin_dato_nuevo" && ind.ultimo_intento) texto += ` (último intento ${_diaMesHora(ind.ultimo_intento)})`;
+  if (est === "sin_intentos") texto += ind.ultimo_intento ? ` desde ${_diaMesHora(ind.ultimo_intento)}` : "";
+  if (est === "manual" && ind.ultima_actualizacion) texto += ` (${_diaMesHora(ind.ultima_actualizacion)})`;
+  const titulo = [ind.estado_componente ? `Lo explica el componente ${ind.estado_componente}.` : "",
+    ind.ultimo_error ? `Error: ${ind.ultimo_error}` : ""].filter(Boolean).join(" ");
+  const alerta = est !== "manual" ? "⚠ " : "";
+  return ` <span class="macro-item-estado${est !== "manual" ? " macro-item-estado-alerta" : ""}" title="${escapeAttr(titulo)}">${alerta}${escapeAttr(texto)}</span>${caminos}`;
+}
+
+// Bloque "Calendario de datos" (v2.52, absorbe "Datos vencidos"): (a) lo que
+// hay que mirar (vencido, estado distinto de al dia, o un camino con error) y
+// (b) lo que sale en los proximos 7 dias, sin las diarias. Misma regla que GET /api/calendario-datos.
+function _bloqueCalendario(indicadores) {
+  const tranquilos = [null, undefined, "al_dia", "sin_registro"];
+  const problemas = indicadores
+    .filter((i) => i.dato_vencido || !tranquilos.includes(i.estado_actualizacion) || (i.caminos_con_error || []).length)
+    .sort((a, b) => (b.dato_vencido - a.dato_vencido) || ((b.dias_sin_dato || 0) - (a.dias_sin_dato || 0)));
+  const hoy = new Date();
+  const hoyIso = `${hoy.getFullYear()}-${String(hoy.getMonth() + 1).padStart(2, "0")}-${String(hoy.getDate()).padStart(2, "0")}`;
+  const en7 = new Date(hoy.getTime() + 7 * 86400000);
+  const limiteIso = `${en7.getFullYear()}-${String(en7.getMonth() + 1).padStart(2, "0")}-${String(en7.getDate()).padStart(2, "0")}`;
+  const proximos = indicadores
+    .filter((i) => i.proxima_actualizacion && i.frecuencia !== "diaria"
+      && i.proxima_actualizacion >= hoyIso && i.proxima_actualizacion <= limiteIso)
+    .sort((a, b) => a.proxima_actualizacion.localeCompare(b.proxima_actualizacion));
+  if (!problemas.length && !proximos.length) return "";
+  const link = (i) => `<a href="#" class="macro-vencido-link" data-ind-id="${i.id}">${escapeAttr(i.nombre)}</a>`;
+  const filasProblemas = problemas.map((i) => {
+    const partes = [`dato: ${i.fecha ? _fechaDato(i) : "—"}`];
+    if (i.dato_vencido) partes.push(`vencido · ${_diasTexto(i.dias_sin_dato)} (máx. ${i.max_dias_sin_dato})`);
+    if (ESTADO_ACTUALIZACION_TEXTO[i.estado_actualizacion]) partes.push(ESTADO_ACTUALIZACION_TEXTO[i.estado_actualizacion]);
+    if ((i.caminos_con_error || []).length) partes.push(`camino con error: ${i.caminos_con_error.join(", ")}`);
+    if (i.ultimo_error) partes.push(`error: ${i.ultimo_error.length > 70 ? i.ultimo_error.slice(0, 70) + "…" : i.ultimo_error}`);
+    partes.push(i.fuente);
+    return `<li>${link(i)} — ${escapeAttr(partes.join(" · "))}</li>`;
+  }).join("");
+  const filasProximos = proximos.map((i) => `<li><strong>${_proximaTexto(i)}</strong> ${link(i)}</li>`).join("");
+  return `
+    <div class="macro-vencidos">
+      <p class="macro-vencidos-titulo">Calendario de datos</p>
+      ${problemas.length ? `<p class="macro-calendario-sub">Para revisar (${problemas.length}): con el dato vencido los umbrales no se evalúan.</p><ul>${filasProblemas}</ul>` : ""}
+      ${proximos.length ? `<p class="macro-calendario-sub">Salen en los próximos 7 días (${proximos.length}; ~ = estimada):</p><ul>${filasProximos}</ul>` : ""}
+    </div>`;
 }
 
 function _macroCard(ind) {
@@ -4477,17 +4805,17 @@ function _macroCard(ind) {
       <button type="button" class="macro-item-toggle" data-hist-id="${ind.id}">${abierto ? "▾ Ocultar histórico" : "▸ Ver histórico"}</button>
       <div class="macro-item-chart" data-hist-id="${ind.id}" ${abierto ? "" : "hidden"}></div>`;
   return `
-    <div class="macro-item${ind.umbral_cruzado ? " macro-item-cruzado" : ""}${abierto || editando ? " macro-item-expandido" : ""}" data-ind-id="${ind.id}">
+    <div class="macro-item${ind.umbral_cruzado ? " macro-item-cruzado" : ""}${ind.dato_vencido ? " macro-item-vencido" : ""}${abierto || editando ? " macro-item-expandido" : ""}" data-ind-id="${ind.id}">
       <div class="macro-item-cabecera">
         <p class="macro-item-label" title="${escapeAttr(`${ind.fuente} — ${ind.serie_origen}`)}">${_puntoSemaforo(ind)}${escapeAttr(ind.nombre)}</p>
         <button type="button" class="macro-item-editar" data-ind-id="${ind.id}" title="Escribir umbral, objetivo o nota">✎</button>
       </div>
-      <p class="macro-item-valor">${fmtValorIndicador(ind.valor, ind)}${_badgesUmbral(ind)}</p>
+      <p class="macro-item-valor">${fmtValorIndicador(ind.valor, ind)}${_badgesUmbral(ind)}${_marcaObjetivo(ind)}${_marcaVencido(ind)}${_marcaEstado(ind)}</p>
       ${deltas}
       ${pctil}
       ${detalle ? `<p class="macro-item-detalle">${detalle}</p>` : ""}
       ${_anotacionResumen(ind)}
-      <p class="macro-item-fecha">${sinDatos ? "sin datos todavía" : `dato: ${_fechaDato(ind)}`}</p>
+      ${_lineaActualizacion(ind)}
       ${hist}
       ${editando ? _formAnotacion(ind) : ""}
     </div>`;
@@ -4503,10 +4831,28 @@ function _macroCard(ind) {
 const NOMBRE_SEMAFORO = { productividad: "Productividad", ciclo_corto: "Ciclo corto", ciclo_largo: "Ciclo largo", valuacion: "Valuación" };
 const maquinaState = { editando: null, historial: {} };  // historial: semaforo -> lista (si esta abierto)
 
+// Color de la tarjeta (v2.57): uno solo, el de indicadores_macro.estado_indicador,
+// en todas las tarjetas (no solo las de un semaforo). El texto va en el title.
+const COLOR_TEXTO = { verde: "verde: sin alerta", amarillo: "amarillo: cruzó el umbral", rojo: "rojo: cruzó el rojo" };
+
 function _puntoSemaforo(ind) {
-  if (!ind.semaforo) return "";
-  const texto = ind.color === "gris" ? "sin umbral cargado, no cuenta" : ind.color;
-  return `<span class="punto-color punto-${ind.color}" title="Semáforo ${NOMBRE_SEMAFORO[ind.semaforo]}: ${texto}"></span>`;
+  let texto;
+  if (ind.dato_vencido) texto = "gris: dato vencido, no cuenta";
+  else if (ind.color === "gris") texto = "gris: contexto (sin umbral), no cuenta";
+  else {
+    texto = COLOR_TEXTO[ind.color];
+    const ejes = [];
+    if (ind.color_nivel) ejes.push(`nivel ${ind.color_nivel}`);
+    if (ind.color_velocidad) ejes.push(`velocidad ${ind.color_velocidad}`);
+    if (ejes.length > 1) texto += ` (${ejes.join(", ")}: manda el peor)`;
+  }
+  const semaforo = ind.semaforo ? `Semáforo ${NOMBRE_SEMAFORO[ind.semaforo]} · ` : "";
+  return `<span class="punto-color punto-${ind.color}${ind.dato_vencido ? " punto-atenuado" : ""}" title="${semaforo}${texto}"></span>`;
+}
+
+function _marcaObjetivo(ind) {
+  return ind.objetivo_cumplido && !ind.dato_vencido
+    ? ` <span class="macro-item-objetivo" title="El valor cumple el objetivo (no cambia el color)">✓ objetivo</span>` : "";
 }
 
 function _semaforoCard(s) {
@@ -4516,7 +4862,7 @@ function _semaforoCard(s) {
     ? `lo define: ${escapeAttr(s.define.nombre)} (${fmtValorIndicador(s.define.valor, s.define)})`
     : "ningún indicador con umbral cargado";
   const miembros = s.indicadores.map((i) => `
-      <li><span class="punto-color punto-${i.color}"></span>${escapeAttr(i.nombre)}
+      <li><span class="punto-color punto-${i.color}${i.dato_vencido ? " punto-atenuado" : ""}" title="${i.dato_vencido ? `gris: dato vencido (${_diasTexto(i.dias_sin_dato)}), no cuenta` : (COLOR_TEXTO[i.color] || "gris: contexto (sin umbral), no cuenta")}"></span>${escapeAttr(i.nombre)}
         <span class="maquina-valor">${fmtValorIndicador(i.valor, i)}</span></li>`).join("");
   const fase = s.fase
     ? `<p class="maquina-fase">${escapeAttr(s.fase.fase)}</p><p class="macro-item-fecha">revisada el ${fechaCorta(s.fase.fecha)}</p>`
@@ -4637,7 +4983,8 @@ function renderMacroPanel(indicadores) {
     if (!secciones.has(ind.seccion)) secciones.set(ind.seccion, []);
     secciones.get(ind.seccion).push(_macroCard(ind));
   }
-  const html = [...secciones].map(([titulo, items]) => _macroSeccion(escapeAttr(titulo), items)).join("");
+  const html = _bloqueCalendario(indicadores)
+    + [...secciones].map(([titulo, items]) => _macroSeccion(escapeAttr(titulo), items)).join("");
   document.getElementById("macro-grid").innerHTML =
     html || `<p class="eventos-vacio">Sin indicadores en el catálogo todavía (correr migrar_v239_indicadores_macro.py).</p>`;
   for (const id of macroHistoricoState.abiertos) cargarYRenderizarHistorico(id);
@@ -4659,6 +5006,13 @@ async function recargarIndicadoresMacro() {
 function wireMacroPanel() {
   const grid = document.getElementById("macro-grid");
   grid.addEventListener("click", async (e) => {
+    const linkVencido = e.target.closest(".macro-vencido-link");
+    if (linkVencido) {
+      e.preventDefault();
+      grid.querySelector(`.macro-item[data-ind-id="${linkVencido.dataset.indId}"]`)
+        ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
     const btnRango = e.target.closest(".macro-chart-rango-btn");
     if (btnRango) {
       const id = btnRango.dataset.histId;
@@ -4714,6 +5068,9 @@ function wireMacroPanel() {
       umbral_valor: num("umbral_valor"),
       umbral_d3m_direccion: form.elements.umbral_d3m_direccion.value || null,
       umbral_d3m_valor: num("umbral_d3m_valor"),
+      rojo_valor: num("rojo_valor"),
+      umbral_inclusivo: form.elements.umbral_inclusivo.checked,
+      rojo_d3m_valor: num("rojo_d3m_valor"),
       objetivo_valor: num("objetivo_valor"),
       nota: form.elements.nota.value.trim() || null,
     };
@@ -5543,10 +5900,118 @@ function poblarSelectsRealEstate() {
     : `<option value="">Sin pasivos cargados</option>`;
 }
 
+// ---- Rentabilidad de alquiler en USD (precios inmobiliarios, etapa 3, 2026-11-20) ----
+// /api/rentabilidad-inmuebles: todo calculado en el servidor (rentabilidad_inmuebles.py).
+function pctONada(v, dec = 2) {
+  return v == null ? "—" : `${fmtNum(v, dec)}%`;
+}
+
+function renderRentabilidadInmuebles(datos) {
+  const body = document.getElementById("rentabilidad-inmuebles-body");
+  if (!datos.length) {
+    body.innerHTML = `<tr><td colspan="9">Sin propiedades activo físico.</td></tr>`;
+    return;
+  }
+  body.innerHTML = datos.map((r) => {
+    const cv = r.contrato_vigente || {};
+    const u = r.ultimos_12m;
+    const meses = u ? `${u.meses_cobrados}${u.anualizado ? " (anualizado)" : ""}${u.cobros_parciales ? `, ${u.cobros_parciales} parcial` : ""}` : "—";
+    return `
+      <tr>
+        <td>${r.alias}</td>
+        <td style="text-align:right">${cv.usd_mes == null ? "—" : fmtUSD(cv.usd_mes)}</td>
+        <td style="text-align:right">${pctONada(cv.current_yield_pct)}</td>
+        <td style="text-align:right">${pctONada(cv.yield_on_cost_pct)}</td>
+        <td style="text-align:right">${pctONada(u && u.bruta.current_yield_pct)}</td>
+        <td style="text-align:right">${pctONada(u && u.bruta.yield_on_cost_pct)}</td>
+        <td style="text-align:right">${pctONada(u && u.neta_parcial.current_yield_pct)}</td>
+        <td style="text-align:right">${pctONada(u && u.neta_parcial.yield_on_cost_pct)}</td>
+        <td>${meses}</td>
+      </tr>`;
+  }).join("");
+
+  const zp = datos[0].zonaprop_cordoba || {};
+  document.getElementById("rentabilidad-inmuebles-zonaprop").textContent = zp.rentabilidad_pct == null ? "" :
+    `Referencia: Zonaprop Córdoba capital, rentabilidad bruta con MEP ${fmtNum(zp.rentabilidad_pct, 2)}% y venta ` +
+    `USD ${fmtNum(zp.indice_venta, 0)}/m² (edición ${String(zp.fecha).slice(0, 7)}; precio publicado, no de cierre).`;
+
+  document.getElementById("rentabilidad-inmuebles-detalle").innerHTML = datos.map(renderDetalleRentabilidad).join("");
+}
+
+function renderDetalleRentabilidad(r) {
+  const t = r.tasacion;
+  const filasMes = r.meses.map((m) => `
+    <tr>
+      <td>${m.periodo}${m.cobro_parcial ? " <strong>(parcial)</strong>" : ""}</td>
+      <td style="text-align:right">${fmtNum(m.monto, 0)} ${m.moneda}</td>
+      <td style="text-align:right">${m.mep_implicito == null ? "—" : fmtNum(m.mep_implicito, 1)}</td>
+      <td style="text-align:right">${fmtUSD(m.alquiler_usd)}</td>
+      <td style="text-align:right">${pctONada(m.current_yield_pct)}</td>
+      <td style="text-align:right">${pctONada(m.yield_on_cost_pct)}</td>
+      <td style="text-align:right">${m.indice_venta_cordoba == null ? "—" : fmtNum(m.indice_venta_cordoba, 0)}</td>
+    </tr>`).join("");
+
+  const aj = r.ajustes;
+  const c = aj.contrato;
+  const estadoContrato = !c ? "Contrato sin definir: se muestran las dos alineaciones del IPC como referencia."
+    : aj.alineacion_confirmada
+      ? `Contrato: ${c.indice_nombre || c.indice}, trimestre que termina ${c.trimestre_termina_meses_antes} mes(es) antes del ajuste. Se marcan diferencias de más de 0,1 pp.`
+      : `Contrato: ${c.indice_nombre || c.indice}, ajuste cada ${c.periodicidad_meses || 3} meses. Alineación del trimestre SIN CONFIRMAR: se muestran las dos y no se marcan diferencias.`;
+  const filasAj = aj.ajustes.map((a) => `
+    <tr>
+      <td>${a.periodo}</td>
+      <td style="text-align:right">${fmtNum(a.monto_anterior, 0)} → ${fmtNum(a.monto, 0)}</td>
+      <td style="text-align:right">${pctONada(a.aplicado_pct)}</td>
+      <td style="text-align:right">${pctONada(a.ipc_3m_termina_1_mes_antes_pct)}</td>
+      <td style="text-align:right">${pctONada(a.ipc_3m_termina_2_meses_antes_pct)}</td>
+      <td style="text-align:right" class="${a.marcar ? "ganancia-negativo" : ""}">${a.diferencia_pp == null ? "—" : `${a.diferencia_pp > 0 ? "+" : ""}${fmtNum(a.diferencia_pp, 2)} pp${a.marcar ? " ⚠" : ""}`}</td>
+    </tr>`).join("");
+  const filasTramo = aj.tramos.map((tr) => `
+    <tr>
+      <td>${tr.desde} → ${tr.hasta}</td>
+      <td style="text-align:right">${fmtNum(tr.monto, 0)}</td>
+      <td style="text-align:right">${fmtUSD(tr.usd_inicio)} → ${fmtUSD(tr.usd_fin)}</td>
+      <td style="text-align:right" class="${tr.variacion_usd_pct >= 0 ? "ganancia-positivo" : "ganancia-negativo"}">${pctONada(tr.variacion_usd_pct, 1)}</td>
+      <td style="text-align:right">${pctONada(tr.variacion_mep_pct, 1)}</td>
+    </tr>`).join("");
+  const p = aj.punta_a_punta;
+  const puntaAPunta = p ? `<p class="eventos-nota">Punta a punta (${p.desde} → ${p.hasta}): alquiler en pesos ${pctONada(p.pesos_pct, 1)}, IPC ${pctONada(p.ipc_pct, 1)}, MEP ${pctONada(p.mep_pct, 1)} → alquiler en USD <strong>${pctONada(p.usd_pct, 1)}</strong>.</p>` : "";
+
+  return `
+    <details class="rentabilidad-detalle">
+      <summary>${r.alias}: detalle mensual y ajustes del contrato</summary>
+      <p class="eventos-nota">Tasación ${t ? `${fmtUSD(t.valor_usd)} (${t.fecha}, ${t.fuente}) × ${r.pct_propiedad}% = ${fmtUSD(t.valor_mi_parte_usd)}` : "sin cargar"} · Costo ${r.costo_usd == null ? "sin cargar" : `${fmtUSD(r.costo_usd)} (${r.costo_fuente})`}</p>
+      <div class="eventos-wrap"><table class="eventos-tabla">
+        <thead><tr><th>Mes</th><th style="text-align:right">Cobrado</th><th style="text-align:right">MEP</th><th style="text-align:right">USD</th><th style="text-align:right">s/ tasación</th><th style="text-align:right">s/ costo</th><th style="text-align:right">Zonaprop Cba USD/m²</th></tr></thead>
+        <tbody>${filasMes || `<tr><td colspan="7">Sin cobros cargados.</td></tr>`}</tbody>
+      </table></div>
+      <p class="eventos-nota">${estadoContrato}</p>
+      ${filasAj ? `<div class="eventos-wrap"><table class="eventos-tabla">
+        <thead><tr><th>Ajuste</th><th style="text-align:right">Monto</th><th style="text-align:right">Aplicado</th><th style="text-align:right">IPC 3m (fin 1 mes antes)</th><th style="text-align:right">IPC 3m (fin 2 meses antes)</th><th style="text-align:right">Diferencia vs. contrato</th></tr></thead>
+        <tbody>${filasAj}</tbody></table></div>` : `<p class="eventos-nota">Sin ajustes todavía.</p>`}
+      ${filasTramo ? `<div class="eventos-wrap"><table class="eventos-tabla">
+        <thead><tr><th>Tramo sin ajuste</th><th style="text-align:right">Pesos</th><th style="text-align:right">USD (inicio → fin)</th><th style="text-align:right">Δ USD</th><th style="text-align:right">Δ MEP</th></tr></thead>
+        <tbody>${filasTramo}</tbody></table></div>` : ""}
+      ${puntaAPunta}
+    </details>`;
+}
+
+async function cargarRentabilidadInmuebles() {
+  try {
+    const resp = await fetch("/api/rentabilidad-inmuebles");
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    renderRentabilidadInmuebles(await resp.json());
+  } catch (e) {
+    document.getElementById("rentabilidad-inmuebles-body").innerHTML =
+      `<tr><td colspan="9">No se pudo calcular la rentabilidad (${e.message}).</td></tr>`;
+  }
+}
+
 async function cargarRealEstate() {
   const [propResp, pasResp] = await Promise.all([fetch("/api/propiedades"), fetch("/api/pasivos")]);
   propiedadesData = await propResp.json();
   pasivosData = await pasResp.json();
+  cargarRentabilidadInmuebles();
   renderPropiedadesTabla();
   poblarSelectsRealEstate();
   document.getElementById("re-formularios-subtitulo").textContent =
@@ -5565,6 +6030,7 @@ async function refrescarResumenYComposicion() {
   const resumen = await resumenResp.json();
   composicion = await composicionResp.json();
   renderPatrimonioTotal(resumen);
+  renderVariacionesPatrimonio(resumen);
   renderNotaComposicion(resumen);
   renderComposicion();
 }
@@ -5706,7 +6172,7 @@ initPanelesColapsables();
 // clase en <body> oculta los controles que escriben (ver style.css) y cada
 // panel con carga lleva el aviso arriba, en vez del formulario.
 const PANELES_CON_CARGA = [
-  "panel-tesis-cartera", "panel-maquina", "panel-macro", "panel-tesis-bonos",
+  "panel-linea-tiempo", "panel-tesis-cartera", "panel-maquina", "panel-macro", "panel-tesis-bonos",
   "panel-tenencias-rv", "ficha-rv", "panel-screener-rv", "panel-rebalanceo",
   "panel-simulador-rv", "panel-cedear-moneda", "panel-cedear-caro-barato",
   "panel-tesis-acciones", "panel-re-formularios", "panel-tesis-inmuebles",
@@ -5735,12 +6201,208 @@ function fechaLarga(iso) {
   return `${dia}/${mes}/${anio}`;
 }
 
+// ============================================================
+// Linea de tiempo de la cartera (v2.62) -- primer panel del Dashboard.
+// Las filas no se editan ni se borran: corregir = evento nuevo con
+// corrige_id. "Ver todos" trae la lista completa (con filtro por tipo y,
+// opcional, las versiones corregidas). El link a la nota arma un
+// obsidian:// con el nombre del vault de /api/config-ui (usuario.json).
+// ============================================================
+let VAULT_OBSIDIAN = null;
+const LT_RECIENTES = 8;
+const LT_TIPOS = {
+  conclusion: { icono: "💡", label: "Conclusión" },
+  decision: { icono: "✅", label: "Decisión" },
+  hipotesis: { icono: "🔬", label: "Hipótesis" },
+  comite: { icono: "👥", label: "Comité" },
+  regla: { icono: "📐", label: "Regla" },
+};
+const LT_ESTADOS = {
+  vigente: "vigente", en_observacion: "en observación", rota: "rota",
+  cerrada: "cerrada", reemplazada: "reemplazada",
+};
+let ltTipoFiltro = "todos";
+let ltVigentes = [];   // ultima version de cada evento (opciones de "Corrige a")
+
+function ltEsc(valor) {
+  return String(valor ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+// Fecha local de hoy (no UTC: a la noche toISOString ya da mañana).
+function ltHoyIso() {
+  const d = new Date();
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+
+function ltLinkNota(nota) {
+  if (!nota) return "";
+  const esLink = nota.startsWith("obsidian://");
+  let href = null;
+  if (esLink) href = nota;
+  else if (VAULT_OBSIDIAN) href = `obsidian://open?vault=${encodeURIComponent(VAULT_OBSIDIAN)}&file=${encodeURIComponent(nota)}`;
+  const nombre = ltEsc(esLink ? "nota del vault" : nota.split("/").pop());
+  return href
+    ? `<a href="${ltEsc(href)}" title="${ltEsc(nota)}">📎 ${nombre}</a>`
+    : `<span title="${ltEsc(nota)}">📎 ${nombre}</span>`;
+}
+
+function ltEventoHTML(e) {
+  const tipo = LT_TIPOS[e.tipo] || { icono: "•", label: e.tipo };
+  const vieja = e.corregida_por != null;
+  const pie = [
+    `<span class="lt-estado lt-estado-${ltEsc(e.estado)}">${LT_ESTADOS[e.estado] || ltEsc(e.estado)}</span>`,
+    `<span>${tipo.label}</span>`,
+    e.corrige_id != null ? `<span>corrige el evento #${e.corrige_id}</span>` : "",
+    vieja ? `<span>corregido por el #${e.corregida_por}</span>` : "",
+    ltLinkNota(e.nota_vault),
+  ].join("");
+  return `
+    <div class="lt-evento${vieja ? " lt-vieja" : ""}" data-id="${e.id}">
+      <div class="lt-fecha">${fechaLarga(e.fecha)}</div>
+      <div class="lt-icono" title="${tipo.label}">${tipo.icono}</div>
+      <div class="lt-cuerpo">
+        <div class="lt-cabecera">
+          <span class="lt-titulo">${ltEsc(e.titulo)}</span>
+          ${e.id_ref ? `<span class="lt-ref">${ltEsc(e.id_ref)}</span>` : ""}
+        </div>
+        <p class="lt-resumen">${ltEsc(e.resumen)}</p>
+        <div class="lt-pie">${pie}</div>
+      </div>
+    </div>`;
+}
+
+function ltRenderLista(cont, eventos, vacio) {
+  cont.innerHTML = eventos.length
+    ? eventos.map(ltEventoHTML).join("")
+    : `<p class="eventos-vacio">${vacio}</p>`;
+}
+
+async function ltFetch(params) {
+  const r = await fetch(`/api/bitacora-cartera?${params.toString()}`);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+
+async function cargarLineaTiempo() {
+  const datos = await ltFetch(new URLSearchParams());
+  ltVigentes = datos.eventos;
+  const u = datos.ultimo;
+  document.getElementById("lt-ultimo").innerHTML = u
+    ? `<strong>Último:</strong> ${fechaLarga(u.fecha)} · ${(LT_TIPOS[u.tipo] || {}).icono || ""} ${ltEsc(u.titulo)}`
+    : "Todavía no hay eventos cargados.";
+  ltRenderLista(document.getElementById("lt-lista"), datos.eventos.slice(0, LT_RECIENTES),
+    "Sin eventos. Cargá el primero con «+ Cargar evento».");
+  document.querySelector("#lt-todos > summary").textContent = `Ver todos (${datos.total})`;
+  ltRenderCorrige();
+  if (document.getElementById("lt-todos").open) await ltCargarTodos();
+}
+
+async function ltCargarTodos() {
+  const params = new URLSearchParams();
+  if (ltTipoFiltro !== "todos") params.append("tipo", ltTipoFiltro);
+  if (document.getElementById("lt-historial").checked) params.append("historial", "true");
+  const datos = await ltFetch(params);
+  const chips = [["todos", "Todos"], ...Object.entries(LT_TIPOS).map(([k, t]) => [k, `${t.icono} ${t.label}`])];
+  document.getElementById("lt-chips").innerHTML = chips.map(([k, label]) => `
+    <button type="button" class="mercado-chip${k === ltTipoFiltro ? " activo" : ""}" data-tipo="${k}">${label}</button>
+  `).join("");
+  ltRenderLista(document.getElementById("lt-lista-todos"), datos.eventos, "Sin eventos para este filtro.");
+}
+
+function ltRenderCorrige() {
+  const sel = document.getElementById("lt-form-corrige");
+  const actual = sel.value;
+  sel.innerHTML = `<option value="">— (evento nuevo)</option>` + ltVigentes.map((e) =>
+    `<option value="${e.id}">#${e.id} · ${fechaLarga(e.fecha)} · ${ltEsc(e.id_ref ? `${e.id_ref} — ` : "")}${ltEsc(e.titulo.slice(0, 70))}</option>`
+  ).join("");
+  sel.value = ltVigentes.some((e) => String(e.id) === actual) ? actual : "";
+}
+
+function ltAbrirForm(abrir) {
+  const form = document.getElementById("lt-form");
+  form.hidden = !abrir;
+  document.getElementById("lt-form-error").hidden = true;
+  if (abrir) {
+    form.reset();
+    document.getElementById("lt-form-fecha").value = ltHoyIso();
+    document.getElementById("lt-form-fecha").max = ltHoyIso();
+    document.getElementById("lt-form-titulo").focus();
+  }
+}
+
+function ltError(e) {
+  console.error("linea de tiempo:", e);
+}
+
+function wireLineaTiempo() {
+  document.getElementById("lt-nuevo-btn").addEventListener("click", () =>
+    ltAbrirForm(document.getElementById("lt-form").hidden));
+  document.getElementById("lt-form-cancelar-btn").addEventListener("click", () => ltAbrirForm(false));
+
+  // Al elegir que evento se corrige, se copian tipo, ID, titulo y nota (se pueden cambiar).
+  document.getElementById("lt-form-corrige").addEventListener("change", (ev) => {
+    const previo = ltVigentes.find((e) => String(e.id) === ev.target.value);
+    if (!previo) return;
+    document.getElementById("lt-form-tipo").value = previo.tipo;
+    document.getElementById("lt-form-id-ref").value = previo.id_ref || "";
+    document.getElementById("lt-form-titulo").value = previo.titulo;
+    document.getElementById("lt-form-nota").value = previo.nota_vault || "";
+  });
+
+  document.getElementById("lt-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const err = document.getElementById("lt-form-error");
+    const valor = (id) => document.getElementById(id).value.trim();
+    const cuerpo = {
+      fecha: valor("lt-form-fecha"),
+      tipo: valor("lt-form-tipo"),
+      estado: valor("lt-form-estado"),
+      id_ref: valor("lt-form-id-ref") || null,
+      titulo: valor("lt-form-titulo"),
+      resumen: valor("lt-form-resumen"),
+      nota_vault: valor("lt-form-nota") || null,
+      corrige_id: valor("lt-form-corrige") ? Number(valor("lt-form-corrige")) : null,
+    };
+    const btn = document.getElementById("lt-form-guardar-btn");
+    btn.disabled = true;
+    try {
+      const r = await fetch("/api/bitacora-cartera", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(cuerpo),
+      });
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        const detalle = Array.isArray(d.detail) ? d.detail.map((x) => x.msg).join("; ") : d.detail;
+        throw new Error(detalle || `HTTP ${r.status}`);
+      }
+      ltAbrirForm(false);
+      await cargarLineaTiempo();
+    } catch (e) {
+      err.textContent = `No se pudo guardar: ${e.message}`;
+      err.hidden = false;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("lt-todos").addEventListener("toggle", (ev) => {
+    if (ev.target.open) ltCargarTodos().catch(ltError);
+  });
+  document.getElementById("lt-chips").addEventListener("click", (ev) => {
+    const chip = ev.target.closest("[data-tipo]");
+    if (!chip) return;
+    ltTipoFiltro = chip.dataset.tipo;
+    ltCargarTodos().catch(ltError);
+  });
+  document.getElementById("lt-historial").addEventListener("change", () => ltCargarTodos().catch(ltError));
+}
+
 async function cargarConfigUi() {
   try {
     const r = await fetch("/api/config-ui");
     if (!r.ok) return;
     const cfg = await r.json();
     if (cfg.nombre) document.title = `PWOS — ${cfg.nombre}`;
+    VAULT_OBSIDIAN = cfg.vault_obsidian || null;
     if (cfg.modo === "demo") {
       aplicarModoDemo(cfg);
     } else {
@@ -5755,6 +6417,19 @@ async function cargarConfigUi() {
 
 async function cargar() {
   await cargarConfigUi();
+  // Comisiones por broker: sin await y aislado (si falla, el resto del Dashboard sigue); despues de la
+  // configuracion para tener las abreviaturas de los brokers.
+  cargarComisiones().catch((err) => {
+    console.error("comisiones-brokers:", err);
+    pintarMetrica("comisiones-total", "—", "no se pudo cargar");
+  });
+  // Linea de tiempo (v2.62): aislada, un error aca no corta el resto del Dashboard.
+  try {
+    wireLineaTiempo();
+    await cargarLineaTiempo();
+  } catch (err) {
+    document.getElementById("lt-ultimo").textContent = `No se pudo cargar la línea de tiempo: ${err.message}`;
+  }
   const respuestas = await Promise.all([
     fetch("/api/resumen"),
     fetch("/api/composicion-jerarquica"),
@@ -5794,6 +6469,7 @@ async function cargar() {
   document.getElementById("subtitulo").textContent = subtituloConBenchmarks(resumen);
   renderEstadoCotizaciones(resumen);
   renderPatrimonioTotal(resumen);
+  cargarVariacionesPatrimonio(resumen);   // aislada, sin await: no frena el resto
   renderNotaComposicion(resumen);
   renderGananciaTotal(resumen, rendimientoSerie);
   renderRiesgoTotal(resumen);
@@ -5897,6 +6573,121 @@ async function cargar() {
   wireRealEstateForms();
 }
 
+// ============================================================
+// Comisiones por broker (ticket de comisiones, etapa 4, 2026-11-23):
+// tarjeta en «Herramientas de diagnóstico» + 4 vistas (dónde operar, costo
+// por broker, auditoría, lo pagado). Datos de /api/comisiones-brokers.
+// ============================================================
+const comisiones = { datos: null, vista: "recomendacion", tamanio: 1000 };
+const NOMBRE_CAT_COMISION = { renta_variable: "Acciones y CEDEARs", titulo_publico: "Bonos", on: "ONs", letra: "Letras" };
+const ESTADO_COMISION = {
+  coincide: "coincide", cobrado_de_mas: "cobrado de más", cobrado_de_menos: "cobrado de menos",
+  dentro_del_tope: "dentro del tope", sobre_tope: "sobre el tope", sin_tarifario: "sin tarifario de la fecha",
+  tarifa_asumida: "tarifa asumida (muestra de boletos)", sin_desglose: "sin desglose",
+};
+const nombreBrokerComision = (b) => escapeAttr(LABELS[b] || b);
+const pctComision = (v) => (v === null || v === undefined ? "—" : `${v.toLocaleString("es-AR", { maximumFractionDigits: 3 })} %`);
+
+async function cargarComisiones() {
+  const resp = await fetch(`/api/comisiones-brokers?tamanio=${comisiones.tamanio}`);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  comisiones.datos = await resp.json();
+  renderTarjetaComisiones();
+  renderComisiones();
+}
+
+function renderTarjetaComisiones() {
+  const d = comisiones.datos;
+  const resumen = Object.entries(d.auditoria.resumen);
+  const alertas = resumen.filter(([, s]) => s.alerta);
+  const pagado12 = Object.values(d.pagado).reduce((a, p) => a + p.costo_12m_usd, 0);
+  const asesor = resumen.filter(([, s]) => s.costo_asesor_usd > 0.005)
+    .map(([b, s]) => `asesor ${nombreBrokerComision(b)} ${fmtUSD(s.costo_asesor_usd)}`);
+  const cambiar = d.recomendaciones.filter((r) => r.recomienda_cambiar);
+  const valor = alertas.length ? `Revisar ${alertas.length} broker${alertas.length > 1 ? "s" : ""}`
+    : (cambiar.length ? "Conviene cambiar" : "Sin reclamos");
+  const partes = [`pagado 12 meses ${fmtUSD(pagado12)}`, ...asesor];
+  pintarMetrica("comisiones-total", valor, partes.join(" · "), alertas.length ? "negativo" : null);
+}
+
+function renderComisiones() {
+  const d = comisiones.datos;
+  const cont = document.getElementById("comisiones-contenido");
+  const nota = document.getElementById("comisiones-nota");
+  document.getElementById("comisiones-tamanio").classList.toggle("hidden", comisiones.vista !== "matriz");
+  if (!d) return;
+  if (comisiones.vista === "recomendacion") {
+    cont.innerHTML = `<div style="overflow-x:auto"><table class="eventos-tabla"><thead><tr>
+      <th>Tipo</th><th>Ops 12 m</th><th>Tamaño habitual</th><th>Más barato</th><th>Ida y vuelta</th><th>Ahorro anual</th><th>Acción</th>
+      </tr></thead><tbody>${d.recomendaciones.map((r) => `<tr>
+        <td>${r.nombre}</td><td>${r.operaciones_12m}</td><td>${fmtUSD(r.tamanio_habitual_usd)}</td>
+        <td>${nombreBrokerComision(r.broker_sugerido)} (${pctComision(r.pct_sugerido)})</td>
+        <td>${fmtUSD(r.ida_y_vuelta_habitual_usd)}</td><td>${fmtUSD(r.ahorro_anual_usd)}</td>
+        <td${r.recomienda_cambiar ? ' class="positivo"' : ""}>${escapeAttr(r.accion)}</td></tr>`).join("")}
+      </tbody></table></div>`;
+    nota.textContent = `* Con la tarifa que paga tu cuenta en cada broker (con asesor: lo acordado). Tamaño habitual = mediana de tus compras y ventas de los últimos 12 meses. Ahorro anual = tu volumen en cada broker × la diferencia de % con el más barato. Se recomienda cambiar solo si supera ${fmtUSD(d.ahorro_minimo_para_cambiar_usd)}.`;
+  } else if (comisiones.vista === "matriz") {
+    const cats = Object.keys(NOMBRE_CAT_COMISION);
+    cont.innerHTML = `<div style="overflow-x:auto"><table class="eventos-tabla"><thead><tr><th>Broker</th>
+      ${cats.map((c) => `<th>${NOMBRE_CAT_COMISION[c]}</th>`).join("")}</tr></thead><tbody>
+      ${d.matriz.map((f) => `<tr><td>${nombreBrokerComision(f.broker)}${f.con_asesor ? " <small>(con asesor)</small>" : ""}</td>
+        ${cats.map((c) => {
+          const x = f.categorias[c];
+          if (!x) return "<td>—</td>";
+          const sin = x.perfil === "acordado" && x.ida_y_vuelta_sin_asesor_usd !== x.ida_y_vuelta_usd
+            ? `<br><small>sin asesor ${fmtUSD(x.ida_y_vuelta_sin_asesor_usd)}</small>` : "";
+          return `<td title="arancel ${pctComision(x.arancel_pct)}${x.iva_arancel ? " + IVA" : ""} + derechos ${pctComision(x.derechos_pct)}, por lado">${fmtUSD(x.ida_y_vuelta_usd)} <small>(${pctComision(x.ida_y_vuelta_pct)})</small>${sin}</td>`;
+        }).join("")}</tr>`).join("")}
+      </tbody></table></div>`;
+    nota.textContent = `* Costo de comprar y vender una operación de ${fmtUSD(d.tamanio_usd)} con la tarifa vigente hoy: arancel (+ IVA en acciones y CEDEARs) + derechos de mercado. Letras con TNA, a ${d.plazo_letras_dias} días.`;
+  } else if (comisiones.vista === "auditoria") {
+    const res = Object.entries(d.auditoria.resumen);
+    const raras = d.auditoria.operaciones.filter((o) => ["cobrado_de_mas", "cobrado_de_menos", "sobre_tope"].includes(o.estado));
+    cont.innerHTML = `<div style="overflow-x:auto"><table class="eventos-tabla"><thead><tr>
+      <th>Broker</th><th>Auditadas</th><th>Coinciden</th><th>De más</th><th>De menos</th><th>Costo del asesor</th><th>Sin auditar</th><th></th>
+      </tr></thead><tbody>${res.map(([b, s]) => `<tr>
+        <td>${nombreBrokerComision(b)}</td><td>${s.auditadas} de ${s.operaciones}</td>
+        <td>${s.coinciden}${s.pct_coinciden !== null ? ` (${s.pct_coinciden} %)` : ""}</td>
+        <td>${s.cobrado_de_mas}${s.cobrado_de_mas ? ` · ${fmtUSD(s.cobrado_de_mas_usd)}` : ""}</td>
+        <td>${s.cobrado_de_menos}${s.cobrado_de_menos ? ` · ${fmtUSD(s.cobrado_de_menos_usd)}` : ""}</td>
+        <td>${s.costo_asesor_usd > 0.005 ? fmtUSD(s.costo_asesor_usd) : "—"}</td>
+        <td>${[s.sin_tarifario && `${s.sin_tarifario} sin tarifario`, s.tarifa_asumida && `${s.tarifa_asumida} tarifa asumida`, s.sin_desglose && `${s.sin_desglose} sin desglose`].filter(Boolean).join(" · ") || "—"}</td>
+        <td${s.alerta ? ' class="negativo"' : ""}>${s.alerta ? escapeAttr(s.alerta) : "sin reclamos"}</td></tr>`).join("")}
+      </tbody></table></div>
+      ${raras.length ? `<p class="metrica-label" style="margin-top:12px">Operaciones que no coinciden</p>
+      <div style="overflow-x:auto"><table class="eventos-tabla"><thead><tr><th>Broker</th><th>Fecha</th><th>Ticker</th><th>Estado</th><th>Cobrado</th><th>Esperado</th><th>Diferencia</th><th>Tarifa</th></tr></thead><tbody>
+      ${raras.map((o) => `<tr><td>${nombreBrokerComision(o.broker)}</td><td>${o.fecha}</td><td>${escapeAttr(o.ticker)}</td>
+        <td>${ESTADO_COMISION[o.estado] || o.estado}</td><td>${o.arancel?.toLocaleString("es-AR")} ${o.moneda}</td>
+        <td>${o.esperado?.toLocaleString("es-AR") ?? "—"} ${o.moneda}</td><td>${fmtUSD(o.diferencia_usd)}</td>
+        <td title="${escapeAttr(o.fuente_tarifa)}">${escapeAttr(o.perfil_referencia)}: ${escapeAttr(o.explicacion)}</td></tr>`).join("")}
+      </tbody></table></div>` : ""}
+      ${d.auditoria.avisos.map((a) => `<p class="eventos-nota">${escapeAttr(a)}</p>`).join("")}`;
+    nota.textContent = "* Tarifario publicado (copia fechada) contra lo cobrado, operación por operación. Con asesor, la referencia es lo acordado y el tope publicado. «Tarifa asumida» y «sin desglose» no se auditan (se listan aparte).";
+  } else {
+    cont.innerHTML = `<div style="overflow-x:auto"><table class="eventos-tabla"><thead><tr>
+      <th>Broker</th><th>Operaciones</th><th>Pagado</th><th>Período</th><th>Últimos 12 meses</th>
+      </tr></thead><tbody>${Object.entries(d.pagado).map(([b, p]) => `<tr>
+        <td>${nombreBrokerComision(b)}</td><td>${p.operaciones}</td><td>${fmtUSD(p.costo_usd)}</td>
+        <td>${p.desde} → ${p.hasta}</td><td>${fmtUSD(p.costo_12m_usd)} (${p.operaciones_12m} ops)</td></tr>`).join("")}
+      </tbody></table></div>`;
+    nota.textContent = "* Arancel + IVA + derechos de mercado de cada compra y venta, en USD al MEP del día.";
+  }
+}
+
+document.getElementById("comisiones-vista").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-vista]");
+  if (!btn || btn.classList.contains("activo")) return;
+  comisiones.vista = btn.dataset.vista;
+  document.querySelectorAll("#comisiones-vista button").forEach((b) => b.classList.toggle("activo", b === btn));
+  renderComisiones();
+});
+document.getElementById("comisiones-tamanio").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-tamanio]");
+  if (!btn || btn.classList.contains("activo")) return;
+  comisiones.tamanio = Number(btn.dataset.tamanio);
+  document.querySelectorAll("#comisiones-tamanio button").forEach((b) => b.classList.toggle("activo", b === btn));
+  cargarComisiones().catch((err) => console.error("comisiones-brokers:", err));
+});
 cargar().catch((err) => {
   document.getElementById("cascada").innerHTML = `
     <div class="error-banner">
