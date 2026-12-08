@@ -347,25 +347,33 @@ def cargar_historia(db_path: Path, ensayo: bool = False) -> dict:
 def backfill(db_path: Path, clave: str, desde: str, hasta: str) -> dict:
     """Compatibilidad (generar_demo.py): carga en `macro_historico` la VENTA de
     cada mes AAAA-MM entre `desde` y `hasta` que tenga informe VIVO con precio
-    extraible. Devuelve {mes: precio o motivo}."""
+    extraible y, del mismo PDF, el ALQUILER de la region (si tiene clave de
+    alquiler y la cifra aparece; nunca se adivina). Devuelve {mes: precio o motivo}."""
     _nombre, codigo = ZPINDEX_REGIONES[clave]
+    clave_alq = ZPINDEX_ALQUILER.get(codigo)
     a, m = map(int, desde.split("-"))
     fin = tuple(map(int, hasta.split("-")))
-    puntos, detalle = [], {}
+    puntos, alquileres, detalle = [], [], {}
     while (a, m) <= fin:
         url = url_zpindex_mes(codigo, a, m)
-        precio = None
+        cifras = {}
         if url:
             r = requests.get(url, headers=_UA, timeout=60)
-            precio = _precio_venta_m2_de_pdf(r.content) if r.ok else None
+            cifras = cifras_de_pdf(r.content) if r.ok else {}
+        precio = cifras.get("venta")
         detalle[f"{a}-{m:02d}"] = precio if precio is not None else ("sin precio extraible" if url else "sin informe")
         if precio is not None:
             puntos.append((f"{a}-{m:02d}-01", precio))
+        if clave_alq and cifras.get("alquiler") is not None:
+            alquileres.append((f"{a}-{m:02d}-01", cifras["alquiler"]))
         a, m = (a + 1, 1) if m == 12 else (a, m + 1)
-    if puntos:
+    if puntos or alquileres:
         con = sqlite3.connect(db_path)
         with con:
-            im.upsert_serie(con, clave, puntos, origen="backfill")
+            if puntos:
+                im.upsert_serie(con, clave, puntos, origen="backfill")
+            if alquileres:
+                im.upsert_serie(con, clave_alq, alquileres, origen="backfill")
         con.close()
     return detalle
 

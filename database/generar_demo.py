@@ -149,6 +149,29 @@ def fase_mercado(ctx) -> None:
         # texto extraible) y probarlos sin cache costaba ~3 minutos.
         detalle = cargar_zpindex.backfill(db, "zpindex_caba_venta_usd_m2", "2025-09", ctx.corte[:7])
     ctx.zpindex_detalle = detalle
+    # Insumos de las series por clase de activo (v2.61/v2.68): todo publico. Una
+    # fuente que falla tras los reintentos frena la demo: una serie a medias no
+    # se publica en silencio.
+    import cargar_series_clases_activo
+    with silencio("series por clase de activo (yfinance/FRED/BCRA/MSCI/IDECBA)"):
+        r = cargar_series_clases_activo.cargar(db)
+    if r["fallas"]:
+        raise RuntimeError(f"series por clase de activo: fallaron {sorted(r['fallas'])}")
+    import cargar_real_estate_largo
+    with silencio("real estate CABA del GCBA 2001-2015 (carga unica)"):
+        cargar_real_estate_largo.cargar(db)
+    # Precio de cierre (UCEMA / RE/MAX) y escrituras (Colegio de Escribanos): el
+    # real estate mensual de las series los usa con la rentabilidad de Zonaprop.
+    import cargar_inmobiliario_cierre
+    with silencio("cierres inmobiliarios CABA (UCEMA / Escribanos)"):
+        cargar_inmobiliario_cierre.cargar(db)
+    import sqlite3
+    con = sqlite3.connect(db)
+    vacias = [c for c in ("ucema_caba_cierre_usd_m2", "escribanos_caba_monto_medio_usd_oficial")
+              if not con.execute("SELECT 1 FROM macro_historico WHERE clave = ? LIMIT 1;", (c,)).fetchone()]
+    con.close()
+    if vacias:
+        raise RuntimeError(f"cierres inmobiliarios: sin datos de {vacias}")
     import cargar_ratios_cedear
     with silencio("ratios de CEDEAR (BYMA + Comafi)"):
         correr_main(cargar_ratios_cedear, ["--db", str(db), "--aplicar", "--confirmar-cambios"])

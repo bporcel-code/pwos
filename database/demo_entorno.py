@@ -103,6 +103,16 @@ def _cachear_requests() -> None:
 
 
 # --- cache de yfinance ----------------------------------------------------------
+def _vacio(valor) -> bool:
+    """None, o un DataFrame/Series/coleccion sin elementos."""
+    if valor is None:
+        return True
+    vacio = getattr(valor, "empty", None)
+    if isinstance(vacio, bool):
+        return vacio
+    return isinstance(valor, (list, tuple, dict, set, str)) and len(valor) == 0
+
+
 def _cachear_yfinance() -> None:
     import yfinance as yf
 
@@ -122,6 +132,8 @@ def _cachear_yfinance() -> None:
         if archivo.exists():
             return pickle.loads(archivo.read_bytes())
         valor = calcular()
+        if _vacio(valor):   # una respuesta vacia (yfinance falla asi a veces) no se guarda: se reintenta
+            return valor
         try:
             archivo.write_bytes(pickle.dumps(valor))
         except Exception:
