@@ -112,5 +112,16 @@
   "real_estate": {
     "tasa_descuento": 0.06,
     "tasa_descuento_fuente": "6% -- referencia de rentabilidad bruta de alquiler residencial en USD (aprox.: bruta, sin gastos/vacancia/impuestos; promedio de mercado, no el rendimiento puntual de esta propiedad)."
+  },
+  "metas_renta": {
+    "_descripcion": "Metas de ingreso mensual del inversor ficticio de la demo (ingreso_metas.py). trayectoria: ingreso anual de base a una fecha, aporte anual y tasa; ingreso siguiente = ingreso + tasa x (aporte + ingreso) por año, hacia `meta` (alarma de ritmo de la tesis de cartera, alarmas_cartera.py).",
+    "metas": [
+      {"id": "meta_0", "nombre": "Meta 0", "usd_mes": 300},
+      {"id": "meta_1", "nombre": "Meta 1", "usd_mes": 600},
+      {"id": "meta_2", "nombre": "Meta 2", "usd_mes": 1500}
+    ],
+    "vigente": "meta_0",
+    "pf_instrumento_por_contenedor": {},
+    "trayectoria": {"base_fecha": "2026-01-05", "base_usd_anio": 4200, "aporte_usd_anio": 6000, "tasa_anual": 0.045, "meta": "meta_1"}
   }
 }

@@ -94,8 +94,71 @@ header {
 .menu-superior {
   flex: 0 0 auto;
   display: flex;
+  align-items: center;
   gap: 4px;
   border-bottom: 1px solid var(--border);
+  /* Siempre visible (2026-12-01, rediseño de navegación): el menú se perdía al
+     bajar (Dashboard 7 pantallas, Bonos 15). Fondo sólido extendido a todo el
+     ancho sin tocar el layout (sombra de 100vmax recortada arriba y abajo). */
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: var(--bg);
+  box-shadow: 0 0 0 100vmax var(--bg);
+  clip-path: inset(0 -100vmax);
+}
+
+/* Paneles destino de un salto (torta → solapa, "Ver todo"): que el título no
+   quede tapado por el menú fijo. */
+.panel {
+  scroll-margin-top: 56px;
+}
+
+/* Fuera del Dashboard el bloque de Patrimonio se oculta; queda esta línea fina
+   dentro de la barra fija. En celular no va: el menú es una tira desplazable. */
+.menu-patrimonio {
+  margin-left: auto;
+  padding: 0 4px 0 16px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.menu-patrimonio strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.menu-patrimonio .positivo { color: var(--positivo); }
+.menu-patrimonio .negativo { color: var(--negativo); }
+.menu-patrimonio[hidden] {
+  display: none;
+}
+
+/* "Restablecer vista" (2026-12-01): chico y discreto, al final de la barra. */
+.menu-superior .menu-restablecer {
+  flex: 0 0 auto;
+  margin-left: 8px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  border-radius: 5px;
+  background: none;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 400;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.menu-superior .menu-restablecer:hover {
+  color: var(--text-primary);
+  border-color: var(--text-secondary);
+}
+/* Sin la linea de patrimonio (Dashboard), el boton se va solo a la derecha. */
+.menu-patrimonio[hidden] + .menu-restablecer {
+  margin-left: auto;
+}
+.menu-superior .menu-restablecer[hidden] {
+  display: none;
 }
 
 .menu-superior button {
@@ -135,6 +198,10 @@ header {
   .menu-superior button {
     white-space: nowrap;
     flex: 0 0 auto;
+  }
+
+  .menu-superior .menu-patrimonio {
+    display: none;
   }
 
   /* Que se note que hay mas solapas a la derecha (2026-10-30): una flecha
@@ -524,7 +591,9 @@ header .metrica-principal .metrica-valor {
   height: 78vh;
   min-height: 560px;
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
+  /* 2026-12-01: 2 columnas (Composicion | Ganancia/perdida); el flujo de pagos
+     paso a una fila propia debajo (.panel-flujo-standalone). */
+  grid-template-columns: 1fr 1fr;
   grid-template-rows: minmax(0, 1fr);
   gap: 16px;
 }
@@ -600,6 +669,16 @@ header .metrica-principal .metrica-valor {
 }
 .panel.panel-colapsado > :not(.panel-header) {
   display: none;
+}
+/* Plegado = titulo + boton: el subtitulo y los controles de la cabecera se
+   ocultan (en celular el subtitulo duplicaba el alto del panel plegado). */
+.panel.panel-colapsado > .panel-header p,
+.panel.panel-colapsado > .panel-header > :not(h2, div:has(> h2), .panel-toggle) {
+  display: none;
+}
+/* En la fila de 3 del Dashboard (alto fijo) el panel plegado no se estira. */
+.cascada > .panel.panel-colapsado {
+  align-self: start;
 }
 
 /* ---- Selector de dimension (panel izquierdo) ---- */
@@ -911,6 +990,33 @@ header .metrica-principal .metrica-valor {
   white-space: nowrap;
 }
 
+/* Gajo con salto a su solapa (2026-12-01): ocupa la fila entera para que entre
+   el link "Ver detalle →" al lado del porcentaje. */
+.legend-fila-detalle {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.legend-fila-detalle .legend-item {
+  flex: 1 1 auto;
+}
+.legend-detalle {
+  flex: none;
+  background: none;
+  border: none;
+  padding: 3px 4px;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.legend-detalle:hover {
+  text-decoration: underline;
+}
+
 .legend-item .legend-pct {
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
@@ -926,11 +1032,76 @@ header .metrica-principal .metrica-valor {
 }
 
 /* ---- Panel de flujo de pagos ---- */
-.flujo-controles {
+/* ⓘ del titulo (2026-12-02): la nota de lectura en un tooltip (hover y foco;
+   con tabindex, un toque en el celular tambien lo abre). Posicionado contra
+   el h2 para no salirse de la pantalla a 420 px. */
+.flujo-titulo { position: relative; }
+/* .panel recorta (overflow: hidden): plegado, el tooltip quedaria cortado. */
+.panel.panel-flujo-standalone { overflow: visible; }
+.flujo-info {
+  margin-left: 7px;
+  font-size: 15px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  cursor: help;
+  outline: none;
+}
+.flujo-info:hover,
+.flujo-info:focus-visible { color: var(--accent); }
+.flujo-info-texto {
+  display: none;
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 30;
+  width: min(380px, calc(100vw - 64px));
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.45;
+  letter-spacing: 0;
+  text-transform: none;
+  white-space: normal;
+}
+.flujo-info:hover .flujo-info-texto,
+.flujo-info:focus .flujo-info-texto { display: block; }
+
+/* Proximos | Historial (2026-12-02) + filtro de riesgo, arriba de la tabla. */
+.flujo-tabla-controles {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-bottom: 8px;
 }
+.flujo-segmentado {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow: hidden;
+}
+.flujo-segmentado button {
+  background: none;
+  border: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 4px 12px;
+  cursor: pointer;
+}
+.flujo-segmentado button + button { border-left: 1px solid var(--border); }
+.flujo-segmentado button:hover { color: var(--text-primary); }
+.flujo-segmentado button.activo {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.flujo-seg-n { font-weight: 400; color: var(--text-secondary); font-size: 11.5px; }
 
 .riesgo-select {
   background: var(--bg);
@@ -968,6 +1139,227 @@ header .metrica-principal .metrica-valor {
   overflow-x: auto;
   padding-bottom: 2px;
   margin-bottom: 8px;
+}
+
+/* KPIs del flujo (2026-12-02): mismo estilo que .acc-kpi, mas chicas. */
+.flujo-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.flujo-kpi.acc-kpi {
+  background: var(--bg);
+  padding: 8px 12px;
+}
+.flujo-kpi .acc-kpi-valor { font-size: 18px; }
+.flujo-kpi .acc-kpi-sub { font-size: 12px; }
+.flujo-kpi .acc-kpi-valor.flujo-kpi-cumple { color: var(--positivo); }
+.flujo-kpi .acc-kpi-valor.flujo-kpi-no-cumple { color: var(--accent); }
+@media (max-width: 700px) {
+  .flujo-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .flujo-kpi.acc-kpi { padding: 7px 10px; }
+  .flujo-kpi .acc-kpi-valor { font-size: 16px; }
+  .flujo-kpi .acc-kpi-label { font-size: 10.5px; }
+}
+
+/* ---- Flujo de pagos a todo el ancho (2026-12-02) ----
+   Se revierte el lado a lado del 01-12 (c692baf): KPIs, grafico y tabla
+   apilados, cada uno a todo el ancho del panel. */
+.panel.panel-flujo-standalone {
+  flex: 0 0 auto;
+}
+.flujo-cuerpo {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.flujo-col-grafico,
+.flujo-col-tabla {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Grafico (2026-12-02): clases propias (flujo-columna/barra) -- .flujo-col y
+   .flujo-bar siguen siendo del cronograma del simulador de bonos. */
+.flujo-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.flujo-rango {
+  margin-right: auto;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.flujo-toggle.flujo-flecha {
+  padding: 1px 10px;
+  font-size: 15px;
+  line-height: 1.2;
+}
+.flujo-toggle:disabled {
+  opacity: 0.35;
+  cursor: default;
+  border-color: var(--border);
+  color: var(--text-secondary);
+}
+.flujo-grafico {
+  --flujo-eje: 34px;
+  position: relative;
+  padding-left: var(--flujo-eje);
+  margin-bottom: 8px;
+}
+.flujo-eje-unidad {
+  position: absolute;
+  left: 0;
+  top: 0;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.flujo-plot {
+  position: relative;
+  height: 220px;
+  margin-top: 18px;  /* lugar para el total de la barra mas alta */
+}
+.flujo-guia {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  pointer-events: none;
+}
+.flujo-guia span {
+  position: absolute;
+  right: calc(100% + 6px);
+  top: 0;
+  transform: translateY(-50%);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.flujo-columnas,
+.flujo-etiquetas {
+  display: flex;
+  gap: 4px;
+}
+.flujo-columnas {
+  position: absolute;
+  inset: 0;
+}
+.flujo-columna {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  cursor: pointer;
+  border-radius: 3px 3px 0 0;
+}
+.flujo-columna:hover { background: color-mix(in srgb, var(--text-primary) 5%, transparent); }
+.flujo-columna.hoy { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.flujo-barra {
+  position: absolute;
+  left: 8%;
+  right: 8%;
+  bottom: 0;
+  display: flex;
+  flex-direction: column-reverse;
+  border-radius: 2px 2px 0 0;
+  overflow: hidden;
+}
+.flujo-barra .flujo-seg {
+  flex: none;
+  width: 100%;
+  min-height: 2px;  /* un dividendo de USD 3 igual se ve */
+}
+.flujo-columna.seleccionada .flujo-barra {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.flujo-columna.pasado .flujo-barra { opacity: 0.75; }
+.flujo-total {
+  position: absolute;
+  left: 0;
+  right: 0;
+  margin-bottom: 2px;
+  text-align: center;
+  font-size: 10.5px;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.flujo-objetivo-linea {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px dashed var(--text-primary);
+  pointer-events: none;
+}
+.flujo-objetivo-linea span {
+  position: absolute;
+  right: 0;
+  bottom: 2px;
+  padding: 0 4px;
+  font-size: 10.5px;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--surface) 85%, transparent);
+  border-radius: 3px;
+  white-space: nowrap;
+}
+.flujo-objetivo-linea.izq span { right: auto; left: 0; }
+.flujo-etiqueta {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 4px;
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.flujo-etiqueta-2 { font-size: 9.5px; min-height: 1.25em; }
+.flujo-etiqueta.pasado { font-style: italic; }
+.flujo-etiqueta.cumple-objetivo { color: var(--positivo); font-weight: 600; }
+.flujo-etiqueta.hoy { color: var(--accent); font-weight: 600; }
+.flujo-etiqueta.seleccionada > span:first-child { text-decoration: underline; text-underline-offset: 2px; }
+.flujo-leyenda .swatch { width: 11px; height: 11px; }
+
+/* Chip del mes elegido + resumen del mes, arriba de la tabla. */
+.flujo-filtro-mes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.flujo-filtro-mes strong { color: var(--text-primary); }
+.flujo-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 600;
+  padding: 2px 10px;
+  cursor: pointer;
+}
+.flujo-chip:hover { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+@media (max-width: 600px) {
+  .flujo-grafico { --flujo-eje: 28px; }
+  .flujo-plot { height: 170px; }
+  .flujo-columnas, .flujo-etiquetas { gap: 2px; }
+  .flujo-total { font-size: 9px; }
+  .flujo-barra { left: 4%; right: 4%; }
 }
 
 .flujo-col {
@@ -1084,6 +1476,90 @@ header .metrica-principal .metrica-valor {
 .flujo-estado-no_cobrado { color: var(--negativo); font-weight: 600; }
 .flujo-estado-estimado { color: var(--text-secondary); }
 
+/* Tabla del flujo (2026-12-02): filas de una linea, sin scroll interno (crece
+   con "Mostrar más"); fila "A confirmar" destacada (ambar = aviso, mismo
+   criterio que su badge). Si en un celular angosto no entra, scroll
+   horizontal de la tabla, nunca vertical. */
+.eventos-wrap.flujo-tabla-wrap {
+  flex: 0 0 auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.flujo-tabla td,
+.flujo-tabla th { white-space: nowrap; }
+.flujo-tabla td { padding-top: 5px; padding-bottom: 5px; }
+.flujo-tipo {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  vertical-align: 1px;
+}
+.flujo-moneda {
+  margin-right: 5px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.flujo-badge {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+.flujo-badge-a_confirmar {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.flujo-badge-estimado {
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--text-secondary) 12%, transparent);
+  font-weight: 500;
+}
+.flujo-badge-cobrado {
+  color: var(--positivo);
+  background: color-mix(in srgb, var(--positivo) 12%, transparent);
+}
+.flujo-badge-no_cobrado {
+  color: var(--negativo);
+  background: color-mix(in srgb, var(--negativo) 12%, transparent);
+}
+.flujo-extra {
+  margin-left: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.flujo-tabla-info {
+  margin-right: auto;
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+@media (max-width: 600px) {
+  /* Contenedor y tipo (tooltip de la fila), marca ARS (tooltip del monto) y
+     marcas extra: no entran. */
+  .flujo-tabla th:nth-child(3),
+  .flujo-tabla td:nth-child(3),
+  .flujo-tabla .flujo-tipo,
+  .flujo-tabla .flujo-moneda,
+  .flujo-tabla .flujo-extra,
+  .flujo-tabla .flujo-th-largo { display: none; }
+  .flujo-tabla td, .flujo-tabla th { padding-left: 4px; padding-right: 4px; }
+  .flujo-tabla td { font-size: 12.5px; }
+  .flujo-badge { padding: 1px 6px; font-size: 11px; }
+}
+.eventos-tabla tr.flujo-fila-confirmar td {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+.eventos-tabla tr.flujo-fila-confirmar td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
 .flujo-col-label {
   margin-top: 4px;
   font-size: 10.5px;
@@ -1166,6 +1642,64 @@ header .metrica-principal .metrica-valor {
   background: rgba(255, 255, 255, 0.03);
 }
 
+/* ---- Tablas grandes con 1ra columna y encabezado fijos (2026-12-01) ----
+   Clase reutilizable: va en el contenedor (.eventos-wrap.tabla-fija). sticky se
+   ancla al ancestro con overflow mas cercano, asi que el scroll de los DOS ejes
+   vive dentro del contenedor (alto maximo 70vh): el encabezado se pega arriba
+   de la tabla, no de la pagina, y no choca con el menu fijo. Fondos solidos
+   (una celda fija transparente dejaria ver las columnas que pasan por debajo);
+   el borde derecho es una sombra porque con border-collapse el borde no viaja
+   con la celda. */
+.eventos-wrap.tabla-fija {
+  max-height: 70vh;
+  overflow: auto;
+}
+.tabla-fija .eventos-tabla th:first-child,
+.tabla-fija .eventos-tabla td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--surface);
+  box-shadow: inset -1px 0 0 var(--border);
+}
+.tabla-fija .eventos-tabla thead th:first-child {
+  z-index: 3;
+}
+.tabla-fija .eventos-tabla tbody tr:hover td:first-child {
+  background: color-mix(in srgb, var(--surface) 97%, white);
+}
+/* Notas con colspan (2026-12-01): app.js las muda a una fila propia de ancho
+   completo; el texto queda siempre a la derecha de la columna fija. */
+.tabla-fija .eventos-tabla tr.fila-nota-fija td {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  text-align: left;
+  padding-top: 2px;
+}
+/* La celda de la nota ocupa toda la fila: no es la columna fija. */
+.tabla-fija .eventos-tabla tr.fila-nota-fija td:first-child {
+  position: static;
+  box-shadow: none;
+}
+/* Le gana a "#vista-analisis-bonos .eventos-tabla td" (todo centrado). */
+#vista-analisis-bonos .tabla-fija .eventos-tabla tr.fila-nota-fija td {
+  text-align: left;
+}
+.tabla-fija .fila-nota-fija .nota-fija {
+  position: sticky;
+  left: calc(var(--ancho-col-fija, 0px) + 6px);
+  display: inline-block;
+  white-space: normal;
+  max-width: calc(var(--ancho-visible, 100%) - var(--ancho-col-fija, 0px) - 18px);
+}
+.tabla-fija .fila-nota-fija .nota-fija strong { color: var(--text-primary); font-weight: 600; }
+/* La fila de datos y su nota se leen juntas: sin linea entre las dos. */
+.tabla-fija .eventos-tabla tr:has(+ tr.fila-nota-fija) td { border-bottom: none; }
+/* Le gana a "#tenencias-body tr.acc-fila-sel td" (fondo semitransparente). */
+#tenencias-body tr.acc-fila-sel td:first-child {
+  background: color-mix(in srgb, var(--surface) 93%, white);
+}
+
 .eventos-vacio {
   padding: 20px;
   text-align: center;
@@ -1190,6 +1724,88 @@ header .metrica-principal .metrica-valor {
 .ganancia-negativo {
   color: var(--negativo);
 }
+
+/* Celular (2026-12-02): la tabla medía 376 px (No realizada) y 421 px
+   (Realizada) en 340 -> scroll interno y la última columna cortada.
+   Encabezados cortos ("Cant.", "Invert. USD"), "no verif." en vez de
+   "no verificable" (el motivo sigue en el tooltip de la fila) y menos
+   padding/fuente. En escritorio, las versiones largas de siempre. */
+#panel-ganancia .g-corto { display: none; }
+@media (max-width: 600px) {
+  /* Encabezado en 2 renglones: titulo + boton de plegar arriba, selector
+     No realizada / Realizada abajo a todo el ancho (a 360 px el titulo
+     quedaba partido en 4 renglones al lado del selector). */
+  #panel-ganancia .panel-header { flex-wrap: wrap; row-gap: 8px; }
+  #panel-ganancia .panel-header h2 { flex: 1 1 0; min-width: 0; }
+  #panel-ganancia .panel-header .panel-toggle { order: 1; }
+  #panel-ganancia #ganancia-vista-toggle { order: 2; flex: 1 0 100%; }
+  #panel-ganancia .g-largo { display: none; }
+  #panel-ganancia .g-corto { display: inline; }
+  #panel-ganancia .eventos-tabla thead th {
+    font-size: 11px;
+    letter-spacing: 0;
+    padding: 6px 4px;
+  }
+  #panel-ganancia .eventos-tabla td {
+    font-size: 12.5px;
+    padding: 6px 4px;
+  }
+}
+/* <= 410 px (360/375/390): ni así entra (Realizada pide ~407 px de pantalla)
+   -> se esconde una columna derivable o secundaria: Cant. en No realizada,
+   Prod. USD en Realizada (= costo + ganancia). 412/420 ven las 5. */
+@media (max-width: 410px) {
+  #panel-ganancia .g-opcional { display: none; }
+}
+
+/* ---- Resumen de tenencias en el Dashboard (2026-12-01): las tarjetas de
+   bonos y de acciones, dos tarjetas lado a lado (una debajo de otra en pantallas
+   angostas). Se ajustan a su contenido (top 10): sin alto minimo de .panel. ---- */
+.resumen-tenencias {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+@media (max-width: 900px) {
+  .resumen-tenencias { grid-template-columns: 1fr; }
+}
+.panel.panel-resumen-tenencias {
+  min-height: 0;
+}
+.resumen-tenencias-sub {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+.resumen-tenencias-tabla th[data-sort] {
+  cursor: pointer;
+  user-select: none;
+}
+.resumen-tenencias-tabla th.orden-activo { color: var(--text-primary); }
+.resumen-tenencias-tabla th.orden-activo[data-dir="desc"]::after { content: " ▾"; }
+.resumen-tenencias-tabla th.orden-activo[data-dir="asc"]::after { content: " ▴"; }
+.resumen-tenencias-tabla td.ganancia-positivo { color: var(--positivo); }
+.resumen-tenencias-tabla td.ganancia-negativo { color: var(--negativo); }
+/* Celdas centradas en TODAS las tablas del Dashboard (2026-12-02, pedido del
+   usuario; antes solo las tarjetas de bonos y acciones y el flujo). Mismo patron que la
+   solapa Bonos: id de la vista + clase + elemento, para ganarle a
+   ".eventos-tabla td.eventos-monto" (a la derecha). */
+#vista-dashboard .eventos-tabla th,
+#vista-dashboard .eventos-tabla td,
+#vista-dashboard .eventos-tabla td.eventos-monto {
+  text-align: center;
+}
+.resumen-tenencias-ver-todo {
+  align-self: flex-end;
+  margin-top: 10px;
+  background: none;
+  border: none;
+  padding: 2px 0;
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.resumen-tenencias-ver-todo:hover { text-decoration: underline; }
 
 /* ---- Panel de rendimiento en el tiempo (Modified Dietz, 2026-08-21).
    Panel STANDALONE, ya no vive adentro de `.cascada` (rediseño mismo
@@ -1817,61 +2433,90 @@ header .metrica-principal .metrica-valor {
    panel mas "pesado" visualmente de la solapa segun el usuario. */
 /* Epica 21 (2026-09-29): 108px -> 150px -- cada tarjeta suma delta
    3m/12m, percentil y anotacion; en 108px partian cada linea en dos. */
+/* Legibilidad (2026-12-01): label/detalle 13px, fecha 12px, valor 20px y grilla
+   minmax(230px) -- las tarjetas de 10,5px no se leian (rediseño de navegacion). */
 .macro-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 8px;
 }
-/* Encabezado de seccion (Epica 15, 2026-09-15) -- vive DENTRO del
-   mismo .macro-grid (sin componente nuevo),
-   por eso necesita grid-column:1/-1 para ocupar la fila completa en
-   vez de convertirse en 1 celda mas del auto-fit. */
+/* Secciones plegables (2026-12-01): cada seccion es un <details> con su propia
+   .macro-grid; el <summary> es el encabezado (antes una celda de ancho completo
+   dentro de una sola grilla). Arriba, el indice de chips salta a cada seccion. */
+.macro-secciones {
+  display: flex;
+  flex-direction: column;
+}
+.macro-seccion {
+  border-top: 1px solid var(--border);
+  scroll-margin-top: 56px;
+}
+.macro-seccion:first-of-type {
+  border-top: none;
+}
 .macro-seccion-titulo {
-  grid-column: 1 / -1;
-  font-size: 12.5px;
+  list-style: none;
+  cursor: pointer;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-secondary);
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  margin: 6px 0 0;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
+  padding: 10px 0;
+  user-select: none;
 }
-.macro-seccion-titulo:first-child {
-  margin-top: 0;
-  padding-top: 0;
-  border-top: none;
+.macro-seccion-titulo::-webkit-details-marker { display: none; }
+.macro-seccion-titulo::before {
+  content: "▸";
+  display: inline-block;
+  width: 1.1em;
+  color: var(--accent);
 }
+.macro-seccion[open] > .macro-seccion-titulo::before { content: "▾"; }
+.macro-seccion-titulo:hover { color: var(--text-primary); }
+.macro-seccion-n { font-weight: 400; }
+.macro-seccion-alertas { color: var(--accent); text-transform: none; letter-spacing: 0; }
+.macro-seccion > .macro-grid { padding-bottom: 12px; }
+.macro-indice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 10px;
+}
+/* Seccion abierta: borde ambar; plegada: atenuada. */
+.macro-indice-chip.abierta { border-color: var(--accent); color: var(--text-primary); }
+.macro-indice-chip:not(.abierta) { opacity: 0.75; }
+.macro-indice-alerta { color: var(--accent); margin-left: 4px; font-size: 10px; vertical-align: middle; }
 .macro-item {
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 5px 7px;
+  padding: 9px 12px;
   background: color-mix(in srgb, var(--surface) 60%, transparent);
 }
 .macro-item-label {
-  font-size: 10.5px;
+  font-size: 13px;
   color: var(--text-secondary);
   text-transform: uppercase;
   letter-spacing: 0.03em;
-  margin: 0 0 2px;
+  margin: 0 0 4px;
 }
 .macro-item-valor {
-  font-size: 14.5px;
+  font-size: 20px;
   font-weight: 600;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
 }
 .macro-item-detalle {
-  font-size: 10.5px;
+  font-size: 13px;
   color: var(--text-secondary);
-  margin: 2px 0 0;
-  line-height: 1.25;
+  margin: 4px 0 0;
+  line-height: 1.35;
 }
 .macro-item-fecha {
-  font-size: 9.5px;
+  font-size: 12px;
   color: var(--text-secondary);
   opacity: 0.75;
-  margin: 2px 0 0;
+  margin: 4px 0 0;
 }
 
 /* Graficos historicos por tile (Epica 13, 2026-09-14) -- colapsados
@@ -2085,10 +2730,10 @@ header .metrica-principal .metrica-valor {
 .macro-item-pctil,
 .macro-item-anotacion,
 .macro-item-nota {
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--text-secondary);
-  margin: 2px 0 0;
-  line-height: 1.25;
+  margin: 3px 0 0;
+  line-height: 1.35;
   font-variant-numeric: tabular-nums;
 }
 .macro-item-pctil strong {
@@ -2797,11 +3442,6 @@ footer {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-}
-.acc-titulo {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
 }
 .acc-fuente {
   margin: 0;
@@ -3694,8 +4334,14 @@ footer {
 
 /* Celular (2026-10-29): "Ver todo" debajo de la tabla del flujo de pagos,
    que en pantallas angostas muestra solo las primeras filas. */
-.eventos-ver-todo {
-  align-self: center;
+.flujo-botones {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.flujo-botones .flujo-toggle {
   margin-top: 8px;
 }
 
@@ -3713,6 +4359,7 @@ footer {
   font-size: 12.5px;
 }
 
+body.modo-demo #liquidez-pf-btn,
 body.modo-demo form.tesis-form,
 body.modo-demo .acc-screener-form,
 body.modo-demo #watchlist-error,
@@ -3907,4 +4554,146 @@ body.modo-demo #lt-nuevo-btn {
   .lt-fecha {
     grid-column: 1 / -1;
   }
+}
+
+/* Retorno total (2026-11-30): marca de cobros sin verificar (del cronograma). */
+.retorno-sin-verificar { color: var(--accent); font-weight: 600; margin-left: 2px; cursor: help; }
+/* Medidas de rendimiento de "Bonos en tenencia" (Retorno total y TIR tenencia),
+   resaltadas en azul tenue para no confundirlas con el ambar de topes/rotacion. */
+#rotacion-tabla .col-rendimiento { background: color-mix(in srgb, var(--series-3) 8%, transparent); }
+#rotacion-tabla th.col-rendimiento { color: var(--text-primary); }
+.tir-corta { opacity: 0.6; }
+
+/* v2.71: aviso del control del DXY (Yahoo vs. H.10 > 0,5 %): ambar de aviso sobre el dato, no rojo. */
+.macro-aviso {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* Sistema de alerta temprana KLR (v2.73): marca 🔔D / 🔔P en los testigos,
+   linea en el detalle (aparte del semaforo) y nivel en el bloque del comite. */
+.macro-item-klr {
+  font-size: 11px;
+  font-weight: 600;
+  margin-left: 4px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  opacity: 0.55;
+  white-space: nowrap;
+}
+.macro-item-klr-prendido {
+  opacity: 1;
+  border-color: var(--estado-rojo);
+  color: var(--estado-rojo);
+}
+.macro-item-klr-sindato {
+  border-style: dashed;
+}
+.macro-item-klr-detalle {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin: 4px 0 0;
+  line-height: 1.35;
+}
+.macro-klr-nivel strong {
+  color: var(--text-primary);
+}
+.macro-klr-nivel-2 strong,
+.macro-klr-nivel-3 strong {
+  color: var(--estado-rojo);
+}
+
+/* Tesis de cartera (v2.74, 2026-12-08): proxima revision y alarmas medidas
+   sobre la cartera, siempre a la vista. Alarma cruzada = mismo ambar
+   (--accent) que .umbral-cruzado: «prestale atencion», no una perdida. */
+.tesis-card-revision {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+.tesis-card-revision.revision-vencida {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.tesis-alarmas {
+  margin: 8px 0;
+  display: grid;
+  gap: 6px;
+}
+.tesis-alarmas-titulo {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.tesis-alarma {
+  display: grid;
+  grid-template-columns: 22px 1fr auto auto;
+  gap: 4px 10px;
+  align-items: baseline;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  text-align: left;
+}
+.tesis-alarma.tesis-alarma-cruzada {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.tesis-alarma-nombre { color: var(--text-primary); }
+.tesis-alarma-valor { font-weight: 600; font-variant-numeric: tabular-nums; }
+.tesis-alarma-umbral { color: var(--text-secondary); font-size: 12px; }
+.tesis-alarma-detalle, .tesis-alarma-accion {
+  grid-column: 2 / -1;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.tesis-alarma-accion { color: var(--accent); }
+@media (max-width: 600px) {
+  .tesis-alarma { grid-template-columns: 22px 1fr; }
+  .tesis-alarma-valor, .tesis-alarma-umbral { grid-column: 2; }
+}
+
+/* Ingreso contra metas (2026-12-08). Semaforo con icono + texto (nunca solo
+   color), con los colores de estado reservados; el grafico reusa las clases del
+   flujo; lo proyectado va tenue (.flujo-seg.estimado). */
+.metas-tabla-wrap { overflow-x: auto; margin: 10px 0; }
+.metas-tabla th, .metas-tabla td { white-space: nowrap; }
+.metas-tabla tr.metas-vigente td { font-weight: 600; }
+.metas-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 400;
+}
+.metas-sem { font-variant-numeric: tabular-nums; }
+.metas-sem-verde { color: var(--estado-verde); }
+.metas-sem-amarillo { color: var(--estado-ambar); }
+.metas-sem-rojo { color: var(--estado-rojo); }
+.metas-sem-gris { color: var(--estado-gris); }
+.flujo-kpi.metas-kpi-verde { border-color: var(--estado-verde); }
+.flujo-kpi.metas-kpi-amarillo { border-color: var(--estado-ambar); }
+.flujo-kpi.metas-kpi-rojo { border-color: var(--estado-rojo); }
+.metas-swatch-proy { background: var(--text-secondary); opacity: 0.55; }
+.metas-grafico .flujo-columnas { gap: 2px; }
+.metas-corto { display: none; }
+@media (max-width: 600px) {
+  .metas-largo { display: none; }
+  .metas-corto { display: inline; }
+  .eventos-tabla.metas-tabla thead th, .eventos-tabla.metas-tabla tbody td { padding: 6px 3px; font-size: 12px; }
+  .metas-tag { display: none; }
+}
+@media (max-width: 600px) {
+  .eventos-tabla.metas-tabla thead th { text-transform: none; letter-spacing: 0; }
+  .eventos-tabla.metas-tabla thead th, .eventos-tabla.metas-tabla tbody td { padding: 5px 2px; font-size: 11.5px; }
+}
+@media (max-width: 380px) {
+  .eventos-tabla.metas-tabla thead th, .eventos-tabla.metas-tabla tbody td { padding: 5px 1px; font-size: 10.5px; }
 }

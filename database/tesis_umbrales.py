@@ -12,6 +12,7 @@ reemplazo.
 Este modulo es solo el CRUD de las reglas; el chequeo contra los feeds
 esta en alertas_umbrales.py (Epica 12 Parte 2).
 """
+import alarmas_cartera
 from indicadores_macro import validar_indicador
 
 TABLAS_VALIDAS = ("cartera", "bonos", "acciones", "inmuebles")
@@ -31,7 +32,13 @@ def _validar_tesis_tabla(tesis_tabla: str) -> None:
 def crear_umbral(con, *, tesis_tabla: str, tesis_id: int, indicador: str,
                   operador: str, valor: float, accion: str) -> int:
     _validar_tesis_tabla(tesis_tabla)
-    validar_indicador(con, indicador)
+    # 2026-12-08: indicadores de CARTERA (alarmas_cartera.py), calculados al
+    # vuelo sobre la cartera; solo tienen sentido en la tesis de cartera.
+    if alarmas_cartera.es_indicador_cartera(indicador):
+        if tesis_tabla != "cartera":
+            raise ValueError(f"{indicador!r} es un indicador de cartera: solo va en la tesis de cartera")
+    else:
+        validar_indicador(con, indicador)
     if operador not in OPERADORES_VALIDOS:
         raise ValueError(f"operador invalido: {operador!r} (validos: {OPERADORES_VALIDOS})")
     if not accion or not accion.strip():

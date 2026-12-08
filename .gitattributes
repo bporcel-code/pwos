@@ -12,3 +12,5 @@ Dockerfile text eol=lf
 * text=auto
 # Copias fechadas de tarifarios: evidencia con SHA-256, se guardan byte a byte (sin conversion de fin de linea)
 privado/tarifarios/** -text
+# Copias fechadas de fichas de fondos (v2.67): mismo criterio
+privado/fichas_fci/** -text

@@ -10,7 +10,7 @@ generado: automáticamente por database/generar_doc_schema.py
 > No editar a mano: los cambios se pierden la próxima vez que se genere.
 > Para actualizarlo, correr el script después de cada migración y commitear el resultado.
 
-**Resumen:** 48 tablas · 6 vistas · 33 relaciones (foreign keys).
+**Resumen:** 54 tablas · 6 vistas · 35 relaciones (foreign keys).
 
 El porqué de las decisiones de diseño está en [las decisiones de arquitectura](../decisiones/README.md).
 
@@ -39,6 +39,7 @@ erDiagram
     gastos_propiedad }o--|| propiedades : "propiedad_id"
     indicadores_anotaciones }o--|| indicadores_catalogo : "indicador_id"
     indicadores_cargas }o--|| indicadores_catalogo : "indicador_id"
+    klr_testigos }o--|| indicadores_catalogo : "indicador_id"
     movimientos }o--|| categorias : "categoria_id"
     movimientos }o--|| cuentas : "cuenta_destino_id"
     movimientos }o--|| cuentas : "cuenta_origen_id"
@@ -48,6 +49,7 @@ erDiagram
     pagos_pasivo }o--|| pasivos : "pasivo_id"
     pasivos }o--|| propiedades : "propiedad_id"
     precios }o--|| activos : "activo_id"
+    precios_marcas }o--|| activos : "activo_id"
     propiedades }o--|| contenedores : "alquiler_contenedor_id"
     tesis_indicadores }o--|| activos : "activo_id"
     tesis_indicadores_historial }o--|| tesis_indicadores : "indicador_id"
@@ -73,12 +75,17 @@ erDiagram
 - [dividendos_proyectados](#dividendos_proyectados)
 - [eventos_corporativos](#eventos_corporativos)
 - [factores_riesgo](#factores_riesgo)
+- [fci_fichas](#fci_fichas)
+- [fedwatch_reuniones](#fedwatch_reuniones)
 - [flujos_esperados](#flujos_esperados)
 - [fundamentales_rv](#fundamentales_rv)
 - [gastos_propiedad](#gastos_propiedad)
 - [indicadores_anotaciones](#indicadores_anotaciones)
 - [indicadores_cargas](#indicadores_cargas)
 - [indicadores_catalogo](#indicadores_catalogo)
+- [klr_nivel_diario](#klr_nivel_diario)
+- [klr_testigos](#klr_testigos)
+- [liquidez_usd_tasas](#liquidez_usd_tasas)
 - [macro_historico](#macro_historico)
 - [maquina_fases](#maquina_fases)
 - [mercado_renta_fija_historico](#mercado_renta_fija_historico)
@@ -91,6 +98,7 @@ erDiagram
 - [patrimonio_diario](#patrimonio_diario)
 - [precios](#precios)
 - [precios_candidatas](#precios_candidatas)
+- [precios_marcas](#precios_marcas)
 - [propiedades](#propiedades)
 - [puesta_al_dia_log](#puesta_al_dia_log)
 - [ratios_cedear](#ratios_cedear)
@@ -367,6 +375,56 @@ erDiagram
 
 - `activo_id` → `activos.id`
 
+### fci_fichas
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `id` | INTEGER |  |  | ✓ |
+| `fondo` | TEXT | sí |  |  |
+| `clase` | TEXT | sí |  |  |
+| `sociedad_gerente` | TEXT | sí |  |  |
+| `moneda` | TEXT | sí | 'USD' |  |
+| `nombre_argentinadatos` | TEXT | sí |  |  |
+| `nombre_ppi` | TEXT |  |  |  |
+| `honorarios_gerente_pct` | REAL |  |  |  |
+| `honorarios_depositaria_pct` | REAL |  |  |  |
+| `depositaria_iva` | INTEGER |  |  |  |
+| `comision_suscripcion_pct` | REAL |  |  |  |
+| `comision_rescate_pct` | REAL |  |  |  |
+| `plazo_rescate_dias` | INTEGER |  |  |  |
+| `invierte_en` | TEXT |  |  |  |
+| `disponible_en` | TEXT |  |  |  |
+| `fecha_info` | DATE | sí |  |  |
+| `fuente_url` | TEXT |  |  |  |
+| `fuente_archivo` | TEXT |  |  |  |
+| `notas` | TEXT |  |  |  |
+| `creado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
+### fedwatch_reuniones
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `id` | INTEGER |  |  | ✓ |
+| `fecha_dato` | DATE | sí |  |  |
+| `reunion` | DATE | sí |  |  |
+| `contrato` | TEXT | sí |  |  |
+| `tasa_previa` | REAL | sí |  |  |
+| `origen_previa` | TEXT | sí |  |  |
+| `tasa_implicita_post` | REAL | sí |  |  |
+| `origen_post` | TEXT | sí |  |  |
+| `movimientos` | REAL | sí |  |  |
+| `prob_baja` | REAL | sí |  |  |
+| `prob_sin_cambio` | REAL | sí |  |  |
+| `prob_suba` | REAL | sí |  |  |
+| `probabilidades_json` | TEXT | sí |  |  |
+| `mas_probable` | TEXT | sí |  |  |
+| `effr` | REAL | sí |  |  |
+| `target_low` | REAL | sí |  |  |
+| `calendario` | TEXT | sí |  |  |
+| `reporte_cme` | TEXT |  |  |  |
+| `creado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+| `actualizado_en` | TIMESTAMP |  |  |  |
+
 ### flujos_esperados
 
 | Columna | Tipo | Obligatoria | Default | Clave primaria |
@@ -503,6 +561,58 @@ erDiagram
 | `semaforo` | TEXT |  |  |  |
 | `max_dias_sin_dato` | INTEGER |  |  |  |
 | `grafico` | TEXT |  |  |  |
+
+### klr_nivel_diario
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `fecha` | DATE |  |  | ✓ |
+| `nivel_base` | INTEGER | sí |  |  |
+| `nivel` | INTEGER | sí |  |  |
+| `testigos_json` | TEXT | sí |  |  |
+| `origen` | TEXT | sí |  |  |
+| `creado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+| `actualizado_en` | TIMESTAMP |  |  |  |
+
+### klr_testigos
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `indicador_id` | TEXT |  |  | ✓ |
+| `familia` | TEXT | sí |  |  |
+| `umbral` | REAL | sí |  |  |
+| `direccion` | TEXT | sí |  |  |
+| `transformacion` | TEXT | sí | 'nivel' |  |
+| `ruido_senal` | REAL |  |  |  |
+| `cuenta_para_nivel` | INTEGER | sí | 1 |  |
+| `rezago_dias` | INTEGER | sí |  |  |
+| `orden` | INTEGER | sí |  |  |
+| `activo` | INTEGER | sí | 1 |  |
+| `vigente_desde` | DATE | sí |  |  |
+| `nota` | TEXT |  |  |  |
+| `actualizado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
+**Relaciones:**
+
+- `indicador_id` → `indicadores_catalogo.id`
+
+### liquidez_usd_tasas
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `id` | INTEGER |  |  | ✓ |
+| `fecha` | DATE | sí |  |  |
+| `tipo` | TEXT | sí |  |  |
+| `instrumento` | TEXT | sí |  |  |
+| `plazo_dias` | INTEGER |  |  |  |
+| `tna` | REAL |  |  |  |
+| `vcp` | REAL |  |  |  |
+| `patrimonio` | REAL |  |  |  |
+| `rend_mes_pct` | REAL |  |  |  |
+| `fuente` | TEXT | sí |  |  |
+| `origen` | TEXT | sí |  |  |
+| `notas` | TEXT |  |  |  |
+| `cargado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
 
 ### macro_historico
 
@@ -686,6 +796,21 @@ erDiagram
 | `cierre_usd` | REAL | sí |  |  |
 | `actualizado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
 
+### precios_marcas
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `id` | INTEGER |  |  | ✓ |
+| `activo_id` | INTEGER | sí |  |  |
+| `fecha` | DATE | sí |  |  |
+| `marca` | TEXT | sí |  |  |
+| `detalle` | TEXT | sí |  |  |
+| `creado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
+**Relaciones:**
+
+- `activo_id` → `activos.id`
+
 ### propiedades
 
 | Columna | Tipo | Obligatoria | Default | Clave primaria |
@@ -803,6 +928,7 @@ erDiagram
 | `fecha_reflexion` | DATE |  |  |  |
 | `creado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
 | `actualizado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+| `proxima_revision` | DATE |  |  |  |
 
 ### tesis_indicadores
 

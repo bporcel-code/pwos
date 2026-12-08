@@ -37,6 +37,12 @@ ETIQUETAS_NO_APLICAN = {"monto"}
 # (tabla.columna, etiqueta) que son datos publicos de mercado: los estados contables
 # de Yahoo traen montos de 11 cifras que el patron de CUIT confunde.
 EXCEPCIONES_BASE = {("fundamentales_rv.series_json", "cuit"): "montos de estados contables (yfinance)"}
+# Excepciones acotadas a valores con una forma fija: se saca solo esa forma y el
+# resto del valor se vuelve a revisar; cualquier otro valor de la columna cuenta.
+# "monetarias id" + numero: variable de la API de estadisticas del BCRA
+# (catalogo de indicadores, v2.71), no un id de movimiento.
+EXCEPCIONES_VALOR = {("indicadores_catalogo.serie_origen", "id_movimiento"):
+                     re.compile(r"^monetarias id \d+(?:\s|;|$)")}
 # Endpoints con parametro de ruta: un valor de la demo.
 CON_RUTA = {"/api/flujo-inmueble/{alias}": {"alias": "DEPTO-CABA-2AMB"}, "/api/tesis/{ticker}": {"ticker": "KO"},
             "/api/simular-bono/{ticker}": {"ticker": "GD35"}, "/api/valuacion-rv/{ticker}": {"ticker": "KO"},
@@ -390,6 +396,9 @@ def privacidad(con) -> tuple[list[str] | None, int]:
                 for etiqueta, rx in patrones:
                     if rx.search(valor):
                         if (f"{tabla}.{col}", etiqueta) in EXCEPCIONES_BASE:
+                            continue
+                        forma = EXCEPCIONES_VALOR.get((f"{tabla}.{col}", etiqueta))
+                        if forma and forma.search(valor) and not rx.search(forma.sub("", valor, count=1)):
                             continue
                         if es_lista_de_mercado(tabla, col, etiqueta, valor):
                             continue

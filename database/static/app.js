@@ -53,7 +53,6 @@ const MESES_CORTOS = [
   "ene", "feb", "mar", "abr", "may", "jun",
   "jul", "ago", "sep", "oct", "nov", "dic",
 ];
-const MESES_VISIBLES_DEFAULT = 12;
 
 function fmtUSD(valor) {
   if (valor === null || valor === undefined) return "—";
@@ -221,11 +220,17 @@ function renderLegend(nodo) {
   cont.innerHTML = hijos.map((h) => {
     const pct = nodo.valor_usd ? Math.round((h.valor_usd / nodo.valor_usd) * 1000) / 10 : 0;
     const color = colorForClave(h.clave);
-    return `
+    const item = `
       <button type="button" class="legend-item" data-clave="${h.clave}">
         <span class="legend-nombre"><span class="swatch" style="background:${color}"></span>${labelFor(h.clave)}</span>
         <span class="legend-pct">${pct}%</span>
       </button>`;
+    const destino = DETALLE_COMPOSICION[h.clave];
+    if (!destino) return item;
+    return `
+      <div class="legend-fila-detalle">${item}
+        <button type="button" class="legend-detalle" data-clave="${h.clave}" title="Ir a ${destino.nombre}">Ver detalle →</button>
+      </div>`;
   }).join("");
 
   cont.querySelectorAll(".legend-item").forEach((el) => {
@@ -233,7 +238,24 @@ function renderLegend(nodo) {
       irANivel(hijos.find((h) => h.clave === el.dataset.clave));
     });
   });
+  cont.querySelectorAll(".legend-detalle").forEach((el) => {
+    el.addEventListener("click", () => {
+      const d = DETALLE_COMPOSICION[el.dataset.clave];
+      cambiarVista(d.vista, d.panel);
+    });
+  });
 }
+
+// Torta -> solapa (2026-12-01): el clic en el gajo sigue bajando de nivel; el
+// link "Ver detalle →" de la leyenda lleva a la tabla de tenencias de la solapa.
+const DESTINO_BONOS = { vista: "analisis-bonos", panel: "panel-rotacion", nombre: "Bonos en tenencia" };
+const DESTINO_ACCIONES = { vista: "analisis-acciones", panel: "panel-tenencias-rv", nombre: "Tenencias de renta variable" };
+const DETALLE_COMPOSICION = {
+  renta_fija: DESTINO_BONOS, bono_soberano: DESTINO_BONOS, bono_provincial: DESTINO_BONOS,
+  bono_cer: DESTINO_BONOS, on: DESTINO_BONOS, lecap: DESTINO_BONOS,
+  renta_variable: DESTINO_ACCIONES, accion: DESTINO_ACCIONES, cedear: DESTINO_ACCIONES,
+  inmuebles: { vista: "real-estate", panel: "panel-propiedades", nombre: "Real Estate" },
+};
 
 document.getElementById("dim-selector").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-dim]");
@@ -255,15 +277,9 @@ document.getElementById("dim-selector").addEventListener("click", (e) => {
 // punteada es el objetivo de renta mensual, que se mide solo contra la renta.
 
 let flujoCobros = { meses: [], eventos: [], objetivo_renta_usd: null };
-let flujoExpandido = false; // horizonte del GRAFICO: 12 meses (default) o todos
 let mesSeleccionado = null; // filtro de la TABLA (independiente del horizonte del grafico)
 let rentaDividendosCobrados = null; // /api/renta-dividendos-cobrados (2026-08-26)
 let filtroRiesgo = "todos"; // filtro de la TABLA por riesgo_bucket (2026-08-22)
-// Celular (2026-10-29): la tabla muestra las primeras filas y "Ver todo"
-// (en escritorio la acota el scroll interno de .eventos-wrap).
-const FILAS_FLUJO_CELULAR = 8;
-const ES_CELULAR = window.matchMedia("(max-width: 600px)");
-let tablaFlujoCompleta = false;
 
 // Orden de apilado (de abajo hacia arriba): renta primero, amortizacion arriba.
 const FLUJO_SEGMENTOS = [
@@ -273,7 +289,6 @@ const FLUJO_SEGMENTOS = [
   { clave: "otros", label: "Interés bancario" },
   { clave: "amortizacion", label: "Amortización" },
 ];
-const TIPO_PAGO_LABEL = Object.fromEntries(FLUJO_SEGMENTOS.map((s) => [s.clave, s.label]));
 const ESTADO_FLUJO_LABEL = {
   estimado: "Estimado", a_confirmar: "A confirmar", cobrado: "Cobrado", no_cobrado: "No cobrado",
 };
@@ -283,154 +298,402 @@ function fmtFechaCorta(iso) {
   return `${dia}/${mes}/${anio.slice(2)}`;
 }
 
+// "2026-12" + 3 -> "2027-03".
+function sumarMesesClave(mes, n) {
+  const [a, m] = mes.split("-").map(Number);
+  const total = a * 12 + (m - 1) + n;
+  return `${Math.floor(total / 12)}-${String((total % 12) + 1).padStart(2, "0")}`;
+}
+
+// "2027-01", "2027-03" -> "ene–mar '27"; si cambia el año, "nov '26 – ene '27".
+function rangoMeses(desde, hasta) {
+  if (desde.slice(0, 4) !== hasta.slice(0, 4)) return `${mesEtiqueta(desde)} – ${mesEtiqueta(hasta)}`;
+  return `${MESES_CORTOS[Number(desde.slice(5)) - 1]}–${mesEtiqueta(hasta)}`;
+}
+
+// KPIs del flujo (2026-12-02), del mismo /api/flujo-cobros que el grafico:
+// - Cobrado este mes = lo confirmado del mes en curso (cobrado_usd del mes).
+// - Falta cobrar este mes = estimados + "A confirmar" del mes (pendiente_usd).
+// - Proximos 3 meses = total (renta + amortizacion) de los 3 meses SIGUIENTES
+//   al actual, para no repetir lo del mes en curso.
+// - Promedio 12 m = renta (sin amortizacion, igual que la linea de objetivo)
+//   del mes actual y los 11 siguientes, contra el objetivo de renta.
+// No dependen del filtro de riesgo (ese filtra solo la tabla).
+function renderFlujoKpis() {
+  const cont = document.getElementById("flujo-kpis");
+  const { meses, eventos, mes_actual: actual, objetivo_renta_usd: objetivo } = flujoCobros;
+  if (!meses.length || !actual) {
+    cont.innerHTML = "";
+    return;
+  }
+  const porMes = Object.fromEntries(meses.map((m) => [m.mes, m]));
+  const delMes = porMes[actual] || { cobrado_usd: 0, pendiente_usd: 0 };
+  const aConfirmar = eventos.filter((e) => e.estado === "a_confirmar");
+  const nMes = aConfirmar.filter((e) => e.fecha.slice(0, 7) === actual).length;
+  const nAtrasados = aConfirmar.filter((e) => e.fecha.slice(0, 7) < actual).length;
+
+  const prox = [1, 2, 3].map((i) => sumarMesesClave(actual, i));
+  const totalProx = prox.reduce((s, m) => s + (porMes[m]?.total_usd || 0), 0);
+  const rentaProx = prox.reduce((s, m) => s + (porMes[m]?.renta_usd || 0), 0);
+
+  const ventana = Array.from({ length: 12 }, (_, i) => sumarMesesClave(actual, i));
+  const promedio = ventana.reduce((s, m) => s + (porMes[m]?.renta_usd || 0), 0) / 12;
+  const cumple = objetivo ? promedio >= objetivo : null;
+
+  const avisos = [];
+  if (nMes) avisos.push(`${nMes} a confirmar`);
+  if (nAtrasados) avisos.push(`+${nAtrasados} atrasado${nAtrasados > 1 ? "s" : ""}`);
+  const subFalta = avisos.length
+    ? `<span class="acc-ambar-txt">${avisos.join(" · ")}</span>`
+    : "estimado al MEP de hoy";
+
+  const tarjeta = (label, valor, sub, titulo, claseValor = "") => `
+    <div class="acc-kpi flujo-kpi" title="${escapeAttr(titulo)}">
+      <p class="acc-kpi-label">${label}</p>
+      <p class="acc-kpi-valor${claseValor}">${valor}</p>
+      <p class="acc-kpi-sub">${sub}</p>
+    </div>`;
+  cont.innerHTML =
+    tarjeta("Cobrado este mes", fmtUSD(delMes.cobrado_usd), mesEtiqueta(actual),
+      `Cobros confirmados de ${mesEtiqueta(actual)} (ya entraron a la cuenta).`)
+    + tarjeta("Falta cobrar este mes", fmtUSD(delMes.pendiente_usd), subFalta,
+      `Estimados y "A confirmar" de ${mesEtiqueta(actual)}.`
+      + (nAtrasados ? ` Hay ${nAtrasados} "A confirmar" de meses anteriores que no suman acá (ver la tabla).` : ""))
+    + tarjeta(`Próximos 3 meses · ${rangoMeses(prox[0], prox[2])}`, fmtUSD(totalProx), `renta ${fmtUSD(rentaProx)} + amortización`,
+      `Total (renta + amortización) de ${mesEtiqueta(prox[0])} a ${mesEtiqueta(prox[2])}, sin el mes en curso.`)
+    + tarjeta("Renta promedio 12 m (sin amortización)", fmtUSD(promedio),
+      objetivo ? `objetivo ${fmtUSD(objetivo)} · ${Math.round((promedio / objetivo) * 100)}%` : "sin objetivo configurado",
+      `Renta mensual promedio (interés, dividendos, alquileres e interés bancario; sin amortización) de ${mesEtiqueta(ventana[0])} a ${mesEtiqueta(ventana[11])}, contra el objetivo de renta.`,
+      cumple === null ? "" : cumple ? " flujo-kpi-cumple" : " flujo-kpi-no-cumple");
+}
+
+// Grafico del flujo (2026-12-02): a todo el ancho, siempre 12 meses (las
+// barras se achican, nunca hay scroll horizontal). La ventana arranca en el
+// mes en curso y las flechas la mueven de a 12 (atras = historial); en los
+// extremos se topea para mostrar siempre 12 meses si los hay. Eje Y en USD
+// con 2-4 lineas guia, total del mes arriba de cada barra, "hoy" en el mes
+// en curso y la linea de objetivo con su etiqueta.
+const MESES_VENTANA_FLUJO = 12;
+let ventanaFlujo = 0; // desplazamiento en bloques de 12 meses desde el mes en curso
+
+function inicioVentanaFlujo() {
+  const meses = flujoCobros.meses;
+  let idx = meses.findIndex((m) => m.mes === flujoCobros.mes_actual);
+  if (idx < 0) idx = meses.findIndex((m) => m.mes > flujoCobros.mes_actual);
+  if (idx < 0) idx = Math.max(0, meses.length - MESES_VENTANA_FLUJO);
+  const tope = Math.max(0, meses.length - MESES_VENTANA_FLUJO);
+  return Math.min(Math.max(idx + ventanaFlujo * MESES_VENTANA_FLUJO, 0), tope);
+}
+
+// Escala "linda": paso 1/2/2,5/5 x 10^n con 2 a 4 lineas guia por encima de
+// 0; de los pasos posibles, el de tope mas bajo (menos aire arriba).
+function escalaFlujo(max) {
+  max = Math.max(max, 1);
+  const mag = 10 ** Math.floor(Math.log10(max / 4));
+  let paso = null;
+  let tope = Infinity;
+  for (const m of [mag / 10, mag, mag * 10]) {
+    for (const f of [1, 2, 2.5, 5]) {
+      const p = f * m;
+      const n = Math.ceil(max / p);
+      if (n >= 2 && n <= 4 && n * p < tope) [paso, tope] = [p, n * p];
+    }
+  }
+  const marcas = [];
+  for (let v = paso; v <= tope + paso / 1000; v += paso) marcas.push(v);
+  return { tope, marcas };
+}
+
+// 640 -> "640"; 1520 -> "1.5k" (USD, sin centavos: es una referencia visual).
+function fmtUsdCompacto(v) {
+  if (v < 1000) return String(Math.round(v));
+  return `${(v / 1000).toLocaleString("en-US", { maximumFractionDigits: 1 })}k`;
+}
+
 function renderFlujoChart() {
   const cont = document.getElementById("flujo-chart");
   const meses = flujoCobros.meses;
+  const prev = document.getElementById("flujo-prev");
+  const next = document.getElementById("flujo-next");
   if (!meses.length) {
     cont.innerHTML = `<p class="eventos-vacio">Sin cobros futuros estimados.</p>`;
+    prev.disabled = next.disabled = true;
+    document.getElementById("flujo-rango").textContent = "";
     return;
   }
 
-  const visibles = flujoExpandido ? meses : meses.slice(0, MESES_VISIBLES_DEFAULT);
-  const objetivo = flujoCobros.objetivo_renta_usd;
-  const max = Math.max(...visibles.map((f) => f.total_usd), objetivo || 0, 1);
-  const alturaObjetivo = objetivo ? (objetivo / max) * 100 : null;
+  const inicio = inicioVentanaFlujo();
+  const visibles = meses.slice(inicio, inicio + MESES_VENTANA_FLUJO);
+  prev.disabled = inicio === 0;
+  next.disabled = inicio + MESES_VENTANA_FLUJO >= meses.length;
+  document.getElementById("flujo-rango").textContent =
+    rangoMeses(visibles[0].mes, visibles[visibles.length - 1].mes);
 
-  cont.innerHTML = visibles.map((f) => {
+  const objetivo = flujoCobros.objetivo_renta_usd;
+  const { tope, marcas } = escalaFlujo(Math.max(...visibles.map((f) => f.total_usd), objetivo || 0));
+  const pct = (v) => (v / tope) * 100;
+
+  const guias = [0, ...marcas].map((v) => `
+      <div class="flujo-guia" style="bottom:${pct(v)}%"><span>${fmtUsdCompacto(v)}</span></div>`).join("");
+  // La etiqueta del objetivo va en la punta (izq. o der.) con las barras mas
+  // bajas, para no tapar el total de un mes.
+  const altoPunta = (lista) => Math.max(...lista.map((f) => f.total_usd), 0);
+  const ladoObjetivo = altoPunta(visibles.slice(-2)) > altoPunta(visibles.slice(0, 2)) ? " izq" : "";
+  const lineaObjetivo = objetivo ? `
+      <div class="flujo-objetivo-linea${ladoObjetivo}" style="bottom:${pct(objetivo)}%">
+        <span>Objetivo USD ${fmtUsdCompacto(objetivo)}</span>
+      </div>` : "";
+
+  const columnas = visibles.map((f, i) => {
     const etiqueta = mesEtiqueta(f.mes);
-    const seleccionada = f.mes === mesSeleccionado ? " seleccionada" : "";
-    const cumple = objetivo && f.renta_usd >= objetivo ? " cumple-objetivo" : "";
-    const pasado = f.mes < flujoCobros.mes_actual ? " pasado" : "";
-    const segmentos = FLUJO_SEGMENTOS.map((s) => {
+    const clases = [
+      f.mes === mesSeleccionado ? "seleccionada" : "",
+      f.mes === flujoCobros.mes_actual ? "hoy" : "",
+      f.mes < flujoCobros.mes_actual ? "pasado" : "",
+      objetivo && f.renta_usd >= objetivo ? "cumple-objetivo" : "",
+    ].filter(Boolean).join(" ");
+    // Cada segmento mide su parte del total del mes; uno chico (p. ej. un
+    // dividendo de USD 3) igual se ve: min-height en el CSS.
+    const segmentos = f.total_usd > 0 ? FLUJO_SEGMENTOS.map((s) => {
       const v = f.por_tipo[s.clave] || 0;
       if (!v) return "";
       const clase = s.clave === "amortizacion" ? " amortizacion" : "";
-      return `<div class="flujo-seg${clase}" style="height:${(v / max) * 100}%;background:${colorForClave(s.clave)}"></div>`;
-    }).join("");
+      return `<div class="flujo-seg${clase}" style="height:${(v / f.total_usd) * 100}%;background:${colorForClave(s.clave)}"></div>`;
+    }).join("") : "";
     const titulo = `${etiqueta}: renta ${fmtUSD(f.renta_usd)}`
       + (objetivo ? ` (objetivo ${fmtUSD(objetivo)})` : "")
       + ` + amortización ${fmtUSD(f.amortizacion_usd)}`
       + ` — cobrado ${fmtUSD(f.cobrado_usd)}, por cobrar ${fmtUSD(f.pendiente_usd)}`
       + (f.estimado_cobrado_usd ? ` — estimado ${fmtUSD(f.estimado_cobrado_usd)} vs. real ${fmtUSD(f.real_cobrado_usd)}` : "")
       + (f.no_cobrado_usd ? ` — no cobrado ${fmtUSD(f.no_cobrado_usd)}` : "");
-    return `
-      <div class="flujo-col${seleccionada}${cumple}${pasado}" data-mes="${f.mes}" title="${titulo}">
-        <div class="flujo-bar-area">
-          <div class="flujo-bar">${segmentos}</div>
-          ${alturaObjetivo !== null ? `<div class="flujo-objetivo" style="bottom:${alturaObjetivo}%"></div>` : ""}
-        </div>
-        <p class="flujo-col-label">${etiqueta}</p>
-      </div>`;
-  }).join("");
+    // 2da linea de la etiqueta: "hoy" en el mes en curso; si no, el año en
+    // enero y en la 1ra columna (en el resto sobra y no entra a 420 px).
+    const [anio, mesNum] = f.mes.split("-");
+    const linea2 = f.mes === flujoCobros.mes_actual ? "hoy"
+      : (i === 0 || mesNum === "01") ? `'${anio.slice(2)}` : "";
+    return {
+      barra: `
+        <div class="flujo-columna ${clases}" data-mes="${f.mes}" title="${escapeAttr(titulo)}">
+          ${f.total_usd > 0 ? `<span class="flujo-total" style="bottom:${pct(f.total_usd)}%">${fmtUsdCompacto(f.total_usd)}</span>` : ""}
+          <div class="flujo-barra" style="height:${pct(f.total_usd)}%">${segmentos}</div>
+        </div>`,
+      etiqueta: `
+        <div class="flujo-etiqueta ${clases}" data-mes="${f.mes}">
+          <span>${MESES_CORTOS[Number(mesNum) - 1]}</span><span class="flujo-etiqueta-2">${linea2}</span>
+        </div>`,
+    };
+  });
 
-  cont.querySelectorAll(".flujo-col").forEach((el) => {
+  cont.innerHTML = `
+    <div class="flujo-eje-unidad">USD</div>
+    <div class="flujo-plot">
+      ${guias}
+      <div class="flujo-columnas">${columnas.map((c) => c.barra).join("")}</div>
+      ${lineaObjetivo}
+    </div>
+    <div class="flujo-etiquetas">${columnas.map((c) => c.etiqueta).join("")}</div>`;
+
+  cont.querySelectorAll("[data-mes]").forEach((el) => {
     el.addEventListener("click", () => {
       const mes = el.dataset.mes;
-      mesSeleccionado = mesSeleccionado === mes ? null : mes; // clic de nuevo = deseleccionar
-      renderFlujoChart();
-      renderEventosTabla();
-      renderFiltroInfo();
+      seleccionarMesFlujo(mesSeleccionado === mes ? null : mes); // clic de nuevo = deseleccionar
     });
   });
 }
 
+function seleccionarMesFlujo(mes) {
+  mesSeleccionado = mes;
+  filasFlujoExtra = 0;
+  renderFlujoChart();
+  renderEventosTabla();
+  renderFiltroInfo();
+}
+
+// Los botones se deshabilitan en los extremos, asi que el desplazamiento
+// nunca se pasa mas de un bloque del tope.
+document.getElementById("flujo-prev").addEventListener("click", () => {
+  ventanaFlujo--;
+  renderFlujoChart();
+});
+document.getElementById("flujo-next").addEventListener("click", () => {
+  ventanaFlujo++;
+  renderFlujoChart();
+});
+
+// Leyenda en una linea debajo del grafico.
 function renderFlujoLeyenda() {
   const objetivo = flujoCobros.objetivo_renta_usd;
   document.getElementById("flujo-leyenda").innerHTML = FLUJO_SEGMENTOS.map((s) => {
     const clase = s.clave === "amortizacion" ? " amortizacion" : "";
     return `<span><span class="swatch${clase}" style="background:${colorForClave(s.clave)}"></span>${s.label}</span>`;
   }).join("")
-    + (objetivo ? `<span><span class="swatch-objetivo"></span>Objetivo de renta ${fmtUSD(objetivo)}/mes</span>` : "")
-    + `<div id="tabla-filtro-info"></div>`;
-  renderFiltroInfo();
+    + (objetivo ? `<span><span class="swatch-objetivo"></span>Objetivo de renta</span>` : "");
 }
 
-// Resumen del mes seleccionado: renta vs. objetivo, amortizacion, cuanto
-// entra en cada moneda y cuanto ya esta cobrado.
+// Mes elegido en el grafico: chip "Mes: may '27 ✕" arriba de la tabla (lo
+// saca) y, al lado, el resumen del mes (renta vs. objetivo, amortizacion,
+// cuanto entra en cada moneda y cuanto ya esta cobrado).
 function renderFiltroInfo() {
-  const cont = document.getElementById("tabla-filtro-info");
-  if (!cont) return;
+  const cont = document.getElementById("flujo-filtro-mes");
   const f = flujoCobros.meses.find((m) => m.mes === mesSeleccionado);
+  cont.classList.toggle("hidden", !f);
   if (!f) {
     cont.innerHTML = "";
     return;
   }
   const objetivo = flujoCobros.objetivo_renta_usd;
   const pctObjetivo = objetivo ? ` (${Math.round((f.renta_usd / objetivo) * 100)}% del objetivo)` : "";
-  cont.className = "flujo-resumen-mes";
   cont.innerHTML = `
-    <strong>${mesEtiqueta(f.mes)}</strong>
+    <button type="button" class="flujo-chip" id="flujo-chip-mes" title="Quitar el filtro de mes">Mes: ${mesEtiqueta(f.mes)} <span aria-hidden="true">✕</span></button>
     <span>Renta <strong>${fmtUSD(f.renta_usd)}</strong>${pctObjetivo}</span>
     <span>Amortización <strong>${fmtUSD(f.amortizacion_usd)}</strong></span>
     <span>Entra: <strong>ARS ${fmtNativo(f.por_moneda.ARS)}</strong> + <strong>USD ${fmtNativo(f.por_moneda.USD)}</strong></span>
     <span>Cobrado ${fmtUSD(f.cobrado_usd)} · por cobrar ${fmtUSD(f.pendiente_usd)}</span>
     ${f.estimado_cobrado_usd ? `<span>Estimado vs. real (lo ya cobrado): ${fmtUSD(f.estimado_cobrado_usd)} → <strong>${fmtUSD(f.real_cobrado_usd)}</strong> (${f.diferencia_usd >= 0 ? "+" : ""}${fmtUSD(f.diferencia_usd)})</span>` : ""}
-    ${f.no_cobrado_usd ? `<span class="flujo-estado-no_cobrado">No cobrado ${fmtUSD(f.no_cobrado_usd)}</span>` : ""}
-    <button type="button" class="flujo-toggle" id="tabla-ver-todo">Ver todo</button>`;
-  document.getElementById("tabla-ver-todo").addEventListener("click", () => {
-    mesSeleccionado = null;
-    renderFlujoChart();
-    renderEventosTabla();
-    renderFiltroInfo();
-  });
+    ${f.no_cobrado_usd ? `<span class="flujo-estado-no_cobrado">No cobrado ${fmtUSD(f.no_cobrado_usd)}</span>` : ""}`;
+  document.getElementById("flujo-chip-mes").addEventListener("click", () => seleccionarMesFlujo(null));
+}
+
+// Tabla del flujo (2026-12-02): a todo el ancho, filas de UNA linea (nowrap),
+// sin scroll interno. Columnas: Fecha | Activo (+ etiqueta del tipo) |
+// Contenedor | Monto USD (el monto original en ARS, en el tooltip) | Estado
+// (badge). Por defecto: los "A confirmar" arriba + los proximos 30 dias, hasta
+// 10 filas; "Mostrar más" suma de a 20 en el lugar. Historial = cobrado y no
+// cobrado, del mas nuevo al mas viejo. Con un mes elegido en el grafico: ese
+// mes entero (todos los estados), en orden de fecha. El filtro de riesgo
+// aplica siempre.
+const FILAS_FLUJO_INICIAL = 10;
+const FILAS_FLUJO_PASO = 20;
+const DIAS_FLUJO_DEFECTO = 30;
+const ESTADOS_HISTORIAL = new Set(["cobrado", "no_cobrado"]);
+const TIPO_FLUJO_CHIP = {
+  cupon: "Interés", amortizacion: "Amortización", alquiler: "Alquiler", dividendo: "Dividendo", otros: "Int. bancario",
+};
+let modoFlujo = "proximos"; // "proximos" | "historial"
+let filasFlujoExtra = 0; // filas sumadas con "Mostrar más" (vuelve a 0 al cambiar de vista o filtro)
+
+// "2026-12-02" + 30 dias -> "2027-01-01" (fecha local, sin pasar por UTC).
+function sumarDiasIso(iso, dias) {
+  const [a, m, d] = iso.split("-").map(Number);
+  const f = new Date(a, m - 1, d + dias);
+  return `${f.getFullYear()}-${String(f.getMonth() + 1).padStart(2, "0")}-${String(f.getDate()).padStart(2, "0")}`;
 }
 
 // Tanda 3: "A confirmar" con movimientos posibles = la conciliacion encontro
 // un empate y no adivino (se confirma con conciliar_flujos.py --vincular).
+// El detalle (estimado vs. real, movimientos posibles) va en el tooltip; al
+// lado del badge, solo una marca corta.
 function celdaEstadoFlujo(e) {
-  let texto = ESTADO_FLUJO_LABEL[e.estado] || e.estado;
+  const texto = ESTADO_FLUJO_LABEL[e.estado] || e.estado;
   let titulo = "";
-  let sub = "";
+  let extra = "";
   if (e.diferencia_usd !== null && e.diferencia_usd !== undefined) {
     const signo = e.diferencia_usd >= 0 ? "+" : "";
-    sub = `<span class="flujo-sub">${signo}${fmtUSD(e.diferencia_usd)}</span>`;
+    extra = `<span class="flujo-extra">${signo}${fmtUSD(e.diferencia_usd)}</span>`;
     titulo = `Estimado ${fmtUSD(e.monto_usd)} · real ${fmtUSD(e.monto_real_usd)}`;
   }
   if (e.candidatos && e.candidatos.length) {
-    texto += ` · ${e.candidatos.length} posibles`;
+    extra = `<span class="flujo-extra">${e.candidatos.length} posibles</span>`;
     titulo = `Flujo ${e.id}: elegir con conciliar_flujos.py --vincular ${e.id} <movimiento>\n`
       + e.candidatos.map((c) => `mov ${c.id} — ${fmtFechaCorta(c.fecha)} ${c.moneda} ${fmtNativo(c.monto)} — ${c.descripcion}`).join("\n");
   }
-  return `<span class="flujo-estado flujo-estado-${e.estado}" title="${escapeAttr(titulo)}">${texto}</span>${sub}`;
+  return `<span class="flujo-badge flujo-badge-${e.estado}" title="${escapeAttr(titulo)}">${texto}</span>${extra}`;
+}
+
+function filaEventoFlujo(e) {
+  const monto = e.monto_real ?? e.monto;
+  const montoUsd = e.monto_real_usd ?? e.monto_usd;
+  // En pesos: marca "ARS" chica al lado y el monto original en el tooltip.
+  const enPesos = e.moneda === "ARS" && monto !== null;
+  const contenedor = e.contenedor ? labelFor(e.contenedor) : "—";
+  const clase = e.estado === "a_confirmar" ? ` class="flujo-fila-confirmar"` : "";
+  return `
+      <tr${clase} title="${escapeAttr(`${TIPO_FLUJO_CHIP[e.tipo] || e.tipo} · ${contenedor}`)}">
+        <td>${fmtFechaCorta(e.fecha)}</td>
+        <td>${e.concepto}<span class="flujo-tipo">${TIPO_FLUJO_CHIP[e.tipo] || e.tipo}</span></td>
+        <td>${contenedor}</td>
+        <td class="eventos-monto"${enPesos ? ` title="Original: ARS ${fmtNativo(monto)}"` : ""}>${enPesos ? `<span class="flujo-moneda">ARS</span>` : ""}${fmtUSD(montoUsd)}</td>
+        <td>${celdaEstadoFlujo(e)}</td>
+      </tr>`;
+}
+
+function separarEventosFlujo(eventos, hoy) {
+  const porFecha = (a, b) => a.fecha.localeCompare(b.fecha);
+  const confirmar = eventos.filter((e) => e.estado === "a_confirmar").sort(porFecha);
+  const proximos = eventos
+    .filter((e) => e.estado !== "a_confirmar" && !ESTADOS_HISTORIAL.has(e.estado) && e.fecha >= hoy)
+    .sort(porFecha);
+  const historial = eventos
+    .filter((e) => e.estado !== "a_confirmar" && (ESTADOS_HISTORIAL.has(e.estado) || e.fecha < hoy))
+    .sort((a, b) => porFecha(b, a));
+  return { confirmar, proximos, historial };
 }
 
 function renderEventosTabla() {
   const body = document.getElementById("eventos-body");
-  let filas = mesSeleccionado
-    ? flujoCobros.eventos.filter((e) => e.fecha.slice(0, 7) === mesSeleccionado)
-    : flujoCobros.eventos;
-  if (filtroRiesgo !== "todos") {
-    filas = filas.filter((e) => e.riesgo_bucket === filtroRiesgo);
+  let filas = flujoCobros.eventos;
+  if (filtroRiesgo !== "todos") filas = filas.filter((e) => e.riesgo_bucket === filtroRiesgo);
+  const hoy = flujoCobros.hoy || new Date().toISOString().slice(0, 10);
+  const { confirmar, proximos, historial } = separarEventosFlujo(filas, hoy);
+
+  let lista;
+  let inicial = FILAS_FLUJO_INICIAL;
+  let aviso = "";
+  if (mesSeleccionado) {
+    lista = filas.filter((e) => e.fecha.slice(0, 7) === mesSeleccionado)
+      .sort((a, b) => a.fecha.localeCompare(b.fecha));
+  } else if (modoFlujo === "historial") {
+    lista = historial;
+  } else {
+    lista = [...confirmar, ...proximos];
+    const limite = sumarDiasIso(hoy, DIAS_FLUJO_DEFECTO);
+    const enVentana = confirmar.length + proximos.filter((e) => e.fecha < limite).length;
+    // Sin nada en los proximos 30 dias, igual se muestra lo que viene.
+    inicial = Math.min(FILAS_FLUJO_INICIAL, enVentana || lista.length);
+    if (confirmar.length) aviso = `<span class="acc-ambar-txt">${confirmar.length} a confirmar</span> · `;
   }
+  const n = Math.min(lista.length, inicial + filasFlujoExtra);
 
-  if (!filas.length) {
-    body.innerHTML = `<tr><td colspan="5" class="eventos-vacio">Sin cobros para mostrar.</td></tr>`;
-    document.getElementById("eventos-ver-todo").classList.add("hidden");
-    return;
+  body.innerHTML = n
+    ? lista.slice(0, n).map(filaEventoFlujo).join("")
+    : `<tr><td colspan="5" class="eventos-vacio">Sin cobros para mostrar.</td></tr>`;
+
+  document.getElementById("flujo-tabla-info").innerHTML = lista.length ? `${aviso}${n} de ${lista.length}` : "";
+  const mas = document.getElementById("flujo-mostrar-mas");
+  mas.classList.toggle("hidden", n >= lista.length);
+  mas.textContent = `Mostrar más (${Math.min(FILAS_FLUJO_PASO, lista.length - n)})`;
+  document.getElementById("flujo-mostrar-menos").classList.toggle("hidden", filasFlujoExtra === 0);
+
+  // Selector: con un mes elegido en el grafico no hay segmento activo (la
+  // tabla muestra el mes entero); elegir uno saca el filtro de mes.
+  for (const [modo, n] of [["proximos", confirmar.length + proximos.length], ["historial", historial.length]]) {
+    const btn = document.getElementById(`flujo-seg-${modo}`);
+    const activo = !mesSeleccionado && modoFlujo === modo;
+    btn.classList.toggle("activo", activo);
+    btn.setAttribute("aria-pressed", String(activo));
+    btn.innerHTML = `${modo === "proximos" ? "Próximos" : "Historial"} <span class="flujo-seg-n">${n}</span>`;
   }
+}
 
-  const boton = document.getElementById("eventos-ver-todo");
-  const recortar = ES_CELULAR.matches && filas.length > FILAS_FLUJO_CELULAR;
-  boton.classList.toggle("hidden", !recortar);
-  boton.textContent = tablaFlujoCompleta ? "Ver menos" : `Ver todo (${filas.length})`;
-  if (recortar && !tablaFlujoCompleta) filas = filas.slice(0, FILAS_FLUJO_CELULAR);
-
-  body.innerHTML = filas.map((e) => {
-    const monto = e.monto_real ?? e.monto;
-    const montoUsd = e.monto_real_usd ?? e.monto_usd;
-    // Monto en la moneda en que entra; si es en pesos, el USD va abajo.
-    const montoCelda = e.moneda === "ARS" && monto !== null
-      ? `ARS ${fmtNativo(monto)}<span class="flujo-sub">${fmtUSD(montoUsd)}</span>`
-      : fmtUSD(montoUsd);
-    return `
-      <tr>
-        <td>${fmtFechaCorta(e.fecha)}</td>
-        <td>${e.concepto}<span class="flujo-sub">${TIPO_PAGO_LABEL[e.tipo] || e.tipo}</span></td>
-        <td>${e.contenedor ? labelFor(e.contenedor) : "—"}</td>
-        <td class="eventos-monto">${montoCelda}</td>
-        <td>${celdaEstadoFlujo(e)}</td>
-      </tr>`;
-  }).join("");
+document.getElementById("flujo-mostrar-mas").addEventListener("click", () => {
+  filasFlujoExtra += FILAS_FLUJO_PASO;
+  renderEventosTabla();
+});
+document.getElementById("flujo-mostrar-menos").addEventListener("click", () => {
+  filasFlujoExtra = 0;
+  renderEventosTabla();
+  document.getElementById("panel-flujo").querySelector(".flujo-col-tabla").scrollIntoView({ block: "nearest" });
+});
+for (const modo of ["proximos", "historial"]) {
+  document.getElementById(`flujo-seg-${modo}`).addEventListener("click", () => {
+    modoFlujo = modo;
+    if (mesSeleccionado) {
+      seleccionarMesFlujo(null); // tambien vuelve a 0 "Mostrar más" y redibuja la tabla
+    } else {
+      filasFlujoExtra = 0;
+      renderEventosTabla();
+    }
+  });
 }
 
 // Barras horizontales genericas para un desglose "por broker" (monto_usd
@@ -481,20 +744,10 @@ function renderRentaCobrada() {
   `;
 }
 
-document.getElementById("flujo-toggle").addEventListener("click", () => {
-  flujoExpandido = !flujoExpandido;
-  document.getElementById("flujo-toggle").textContent = flujoExpandido ? "Ver menos" : "Ver todo";
-  renderFlujoChart();
-});
-
-document.getElementById("eventos-ver-todo").addEventListener("click", () => {
-  tablaFlujoCompleta = !tablaFlujoCompleta;
-  renderEventosTabla();
-});
-ES_CELULAR.addEventListener("change", () => renderEventosTabla());
 
 document.getElementById("riesgo-filtro").addEventListener("change", (e) => {
   filtroRiesgo = e.target.value;
+  filasFlujoExtra = 0;
   renderEventosTabla();
 });
 
@@ -564,6 +817,27 @@ function renderPatrimonioTotal(resumen) {
     ? `activos ${fmtUSD(resumen.total_activos_usd)} − deudas ${fmtUSD(resumen.total_pasivos)}`
     : "sin deudas cargadas";
   pintarMetrica("patrimonio-total", fmtUSD(resumen.patrimonio_total), detalle, null);
+  menuPatrimonio.total = resumen.patrimonio_total;
+  renderMenuPatrimonio();
+}
+
+// Linea fina "Patrimonio · día" dentro del menu fijo (2026-12-01): fuera del
+// Dashboard el bloque grande de Patrimonio se oculta. Mismos numeros que la
+// tarjeta (patrimonio de /api/resumen y la variacion diaria ya calculada).
+const menuPatrimonio = { total: null, diaUsd: null, diaPct: null };
+
+function renderMenuPatrimonio() {
+  const el = document.getElementById("menu-patrimonio");
+  if (menuPatrimonio.total == null) return;
+  const { diaUsd, diaPct } = menuPatrimonio;
+  let dia = "";
+  if (diaUsd != null) {
+    const clase = diaUsd > 0 ? "positivo" : diaUsd < 0 ? "negativo" : "";
+    dia = ` · día <span class="${clase}">${fmtPct(diaPct)}</span>`;  // fmtPct ya pone el "+"
+  }
+  el.innerHTML = `Patrimonio <strong>${fmtUSD(menuPatrimonio.total)}</strong>${dia}`;
+  el.title = diaUsd != null ? `Variación diaria ${diaUsd > 0 ? "+" : ""}${fmtUSD(diaUsd)} (incluye aportes y retiros)` : "";
+  el.hidden = vistaActual === "dashboard";
 }
 
 // Variaciones del patrimonio (v2.63): patrimonio de /api/resumen contra la
@@ -594,6 +868,11 @@ function pintarVariacion(id, actual, base) {
   usdEl.textContent = `${redondeado > 0 ? "+" : ""}${fmtUSD(redondeado)}`;
   pctEl.textContent = fmtPct(Math.round(pct * 100) / 100);
   baseEl.textContent = `vs. ${fechaCorta(base.fecha)}`;
+  if (id === "var-diaria") {
+    menuPatrimonio.diaUsd = redondeado;
+    menuPatrimonio.diaPct = Math.round(pct * 100) / 100;
+    renderMenuPatrimonio();
+  }
   el.title = `Contra el ${fechaCorta(base.fecha)}: ${fmtUSD(base.patrimonio_neto_usd)} `
     + `(activos ${fmtUSD(base.patrimonio_bruto_usd)} − deudas ${fmtUSD(base.deudas_usd)})`
     + (base.fecha !== base.objetivo ? `. Sin dato del ${fechaCorta(base.objetivo)}: se usa el anterior más cercano.` : ".");
@@ -820,21 +1099,28 @@ function renderGananciaFiltroL2() {
   });
 }
 
+// En celular (<= 600 px) la tabla no entraba (376-421 px en 340): cada
+// encabezado lleva su version corta y CSS muestra una u otra (2026-12-02).
+// g-opcional: la columna que se esconde en pantallas de <= 410 px (Cant. /
+// Prod. USD), donde ni con encabezados cortos entra la tabla.
+const thGanancia = (largo, corto, clase = "") => `<th${clase ? ` class="${clase}"` : ""}><span class="g-largo">${largo}</span><span class="g-corto">${corto}</span></th>`;
+const NO_VERIFICABLE_GANANCIA = `<span class="g-largo">no verificable</span><span class="g-corto">no verif.</span>`;
+
 function renderGananciaHead() {
   const fila = document.getElementById("ganancia-head");
   fila.innerHTML = vistaGanancia === "realizada"
     ? `
         <th>Activo</th>
-        <th style="text-align:right">Costo vendido (USD)</th>
-        <th style="text-align:right">Producido (USD)</th>
-        <th style="text-align:right">Ganancia realizada (USD)</th>
-        <th style="text-align:right">Ganancia (%)</th>`
+        ${thGanancia("Costo vendido (USD)", "Costo USD")}
+        ${thGanancia("Producido (USD)", "Prod. USD", "g-opcional")}
+        ${thGanancia("Ganancia realizada (USD)", "Gan. USD")}
+        ${thGanancia("Ganancia (%)", "Gan. %")}`
     : `
         <th>Activo</th>
-        <th style="text-align:right">Cantidad</th>
-        <th style="text-align:right">Invertido (USD)</th>
-        <th style="text-align:right">Valor actual (USD)</th>
-        <th style="text-align:right">Ganancia (%)</th>`;
+        ${thGanancia("Cantidad", "Cant.", "g-opcional")}
+        ${thGanancia("Invertido (USD)", "Invert. USD")}
+        ${thGanancia("Valor actual (USD)", "Valor USD")}
+        ${thGanancia("Ganancia (%)", "Gan. %")}`;
 }
 
 function renderGananciaSubtotal() {
@@ -901,8 +1187,8 @@ function renderGananciaTabla() {
         return `
           <tr title="${f.motivo_no_verificable_realizada || ""}">
             <td>${f.ticker}</td>
-            <td class="eventos-monto">no verificable</td>
-            <td class="eventos-monto">no verificable</td>
+            <td class="eventos-monto">${NO_VERIFICABLE_GANANCIA}</td>
+            <td class="eventos-monto g-opcional">${NO_VERIFICABLE_GANANCIA}</td>
             <td class="eventos-monto">—</td>
             <td class="eventos-monto">—</td>
           </tr>`;
@@ -912,7 +1198,7 @@ function renderGananciaTabla() {
         <tr>
           <td>${f.ticker}</td>
           <td class="eventos-monto">${fmtUSD(f.costo_vendido_usd)}</td>
-          <td class="eventos-monto">${fmtUSD(f.producido_usd)}</td>
+          <td class="eventos-monto g-opcional">${fmtUSD(f.producido_usd)}</td>
           <td class="eventos-monto ${claseColor}">${fmtUSD(f.ganancia_realizada_usd)}</td>
           <td class="eventos-monto ${claseColor}">${f.ganancia_realizada_porcentaje === null ? "—" : fmtPct(f.ganancia_realizada_porcentaje)}</td>
         </tr>`;
@@ -929,8 +1215,8 @@ function renderGananciaTabla() {
       return `
         <tr title="${f.motivo_no_verificable || ""}">
           <td>${f.ticker}</td>
-          <td class="eventos-monto">${fmtCantidad(f.cantidad)}</td>
-          <td class="eventos-monto">no verificable</td>
+          <td class="eventos-monto g-opcional">${fmtCantidad(f.cantidad)}</td>
+          <td class="eventos-monto">${NO_VERIFICABLE_GANANCIA}</td>
           <td class="eventos-monto">${fmtUSD(f.valor_actual_usd)}</td>
           <td class="eventos-monto">—</td>
         </tr>`;
@@ -939,7 +1225,7 @@ function renderGananciaTabla() {
     return `
       <tr>
         <td>${f.ticker}</td>
-        <td class="eventos-monto">${fmtCantidad(f.cantidad)}</td>
+        <td class="eventos-monto g-opcional">${fmtCantidad(f.cantidad)}</td>
         <td class="eventos-monto">${fmtUSD(f.invertido_usd)}</td>
         <td class="eventos-monto">${fmtUSD(f.valor_actual_usd)}</td>
         <td class="eventos-monto ${claseColor}">${fmtPct(f.ganancia_porcentaje)}</td>
@@ -1505,6 +1791,44 @@ function renderRotacionChips() {
   `).join("");
 }
 
+// Retorno total (2026-11-30, retorno_total.py): solo precio, total (con
+// cupones, amortizaciones y dividendos cobrados) y TIR de la tenencia, en el
+// ciclo vigente. "*" = incluye cobros sin verificar (del cronograma, sin
+// movimiento real todavia). Compartido por "Bonos en tenencia" y la tenencia de RV.
+function celdasRetorno(f, { conCobros = false, resaltar = false } = {}) {
+  const claseRend = resaltar ? " col-rendimiento" : "";
+  const mesesCiclo = f.fecha_inicio_ciclo
+    ? (Date.now() - new Date(f.fecha_inicio_ciclo + "T00:00:00")) / (1000 * 60 * 60 * 24 * 30.44)
+    : null;
+  const tirCorta = f.tir_tenencia_pct != null && mesesCiclo != null && mesesCiclo < 12;
+  const motivo = escapeAttr(f.motivo_retorno || "sin cálculo");
+  const notas = (f.notas_retorno || []).join(" · ");
+  const desde = f.fecha_inicio_ciclo ? `Ciclo vigente desde ${f.fecha_inicio_ciclo}` : "";
+  const canje = f.canje_origen ? ` (incluye la cadena de canje: ${f.canje_origen.join(", ")})` : "";
+  const sinVerif = f.cobros_sin_verificar
+    ? `Incluye USD ${fmtNum(f.cobros_sin_verificar_usd, 2)} de cobros sin verificar (salen del cronograma, sin movimiento real todavía).`
+    : "";
+  const tituloCobros = escapeAttr(
+    [`Cupones USD ${fmtNum(f.cobros_cupon_usd ?? 0, 2)} · Amortizaciones USD ${fmtNum(f.cobros_amortizacion_usd ?? 0, 2)} · Dividendos USD ${fmtNum(f.cobros_dividendo_usd ?? 0, 2)}`,
+     sinVerif, desde + canje].filter(Boolean).join("\n"));
+  const marca = f.cobros_sin_verificar ? `<span class="retorno-sin-verificar" title="${escapeAttr(sinVerif)}">*</span>` : "";
+  const celdaCobros = conCobros
+    ? `<td class="eventos-monto" title="${tituloCobros}">${f.cobros_acumulados_usd == null ? "—" : fmtUSD(f.cobros_acumulados_usd)}${marca}</td>`
+    : "";
+  if (!f.retorno_verificable) {
+    return celdaCobros + `<td class="eventos-monto" colspan="3" title="${motivo}">— <span class="acc-tenue">${motivo}</span></td>`;
+  }
+  const tituloTotal = escapeAttr(["Precio + cupones + amortizaciones (+ dividendos) sobre lo invertido.", desde + canje, sinVerif, notas].filter(Boolean).join("\n"));
+  const tituloTir = escapeAttr(f.motivo_tir || [
+    "Tasa anual de tus flujos reales (compras, ventas, cobros y valor de hoy), con fechas, en USD.",
+    tirCorta ? `Ciclo de ${fmtNum(mesesCiclo, 0)} meses: poco confiable con menos de 12.` : "",
+  ].filter(Boolean).join("\n"));
+  return celdaCobros + `
+    <td class="eventos-monto" title="${escapeAttr(desde)}">${fmtPctEs(f.retorno_precio_pct)}</td>
+    <td class="eventos-monto${claseRend}" title="${tituloTotal}"><strong>${fmtPctEs(f.retorno_total_pct)}</strong>${marca}</td>
+    <td class="eventos-monto${claseRend}${tirCorta ? " tir-corta" : ""}" title="${tituloTir}">${fmtPctEs(f.tir_tenencia_pct)}</td>`;
+}
+
 function renderRotacionBonos() {
   const moneda = document.getElementById("rotacion-moneda").value;
   const { campo, desc } = rotacionSort;
@@ -1533,7 +1857,8 @@ function renderRotacionBonos() {
         return `<tr class="rotacion-sin-calcular"><td>${f.ticker}</td><td>${emisor}</td>` +
                `<td class="mercado-cat-celda">${f.categoria_label}</td>` +
                `<td class="eventos-monto">${duration}</td>` +
-               `<td colspan="10">sin TIR calculable — ${f.motivo}</td></tr>`;
+               `<td colspan="7">sin TIR calculable — ${f.motivo}</td>` +
+               `${celdasRetorno(f, { conCobros: true, resaltar: true })}<td colspan="3"></td></tr>`;
       }
       const clasePp = f.candidato_a_rotar ? "rotacion-candidato" : "";
       // Bonos CER: TIR real (CER + x%), ver tir_bonos.py.
@@ -1551,14 +1876,116 @@ function renderRotacionBonos() {
           <td class="eventos-monto">${f.paridad_pct == null ? "—" : fmtNum(f.paridad_pct)}</td>
           <td class="eventos-monto">${fmtUSD(f.invertido_usd)}</td>
           <td class="eventos-monto">${fmtUSD(f.valorizacion_usd)}</td>
+          ${celdasRetorno(f, { conCobros: true, resaltar: true })}
           <td class="eventos-monto">${fmtPct(f.tir_entrada_pct)}${real}</td>
           <td class="eventos-monto">${fmtPct(f.tir_hoy_pct)}${real}</td>
-          <td class="eventos-monto ${clasePp}">${fmtPct(f.compresion_pp)}</td>
+          <td class="eventos-monto ${clasePp}">${f.compresion_pp > 0 ? "+" : ""}${fmtNum(f.compresion_pp, 2)} pp</td>
         </tr>
       `;
     })
-    .join("") || `<tr><td colspan="14" class="eventos-vacio">Sin bonos para este filtro.</td></tr>`;
+    .join("") || `<tr><td colspan="18" class="eventos-vacio">Sin bonos para este filtro.</td></tr>`;
 }
+
+// ============================================================
+// Resumen de tenencias en el Dashboard (2026-12-01): las tarjetas de
+// bonos y de acciones, top 10 por valor. Sin fetch ni calculo propio: valor de las
+// tablas de las solapas (rotacionBonosData / tenenciasRvData), G/P de
+// /api/ganancia-por-activo (el mismo numero del panel "Ganancia / perdida por
+// activo": % = ganancia_porcentaje, USD = valor + amortizacion cobrada −
+// invertido, su misma formula) y peso sobre los activos totales de /api/resumen.
+// ============================================================
+const TOP_RESUMEN_TENENCIAS = 10;
+const resumenTenencias = {
+  bonos: { filas: null, total: 0, sort: { campo: "valor", desc: true }, error: null },
+  acciones: { filas: null, total: 0, sort: { campo: "valor", desc: true }, error: null },
+};
+
+function armarResumenTenencias(clave, posiciones, campoValor) {
+  const gp = Object.fromEntries(gananciaCompleta.map((g) => [g.ticker, g]));
+  const totalActivos = resumenActivos?.total || null;
+  const filas = posiciones
+    .filter((p) => p[campoValor] != null)
+    .sort((a, b) => b[campoValor] - a[campoValor])
+    .slice(0, TOP_RESUMEN_TENENCIAS)
+    .map((p) => {
+      const g = gp[p.ticker];
+      const ok = g && g.verificable && g.invertido_usd != null;
+      return {
+        ticker: p.ticker,
+        valor: p[campoValor],
+        peso: totalActivos ? (p[campoValor] / totalActivos) * 100 : null,
+        gp_usd: ok ? g.valor_actual_usd + (g.amortizacion_cobrada_usd || 0) - g.invertido_usd : null,
+        gp_pct: ok ? g.ganancia_porcentaje : null,
+        motivo: g && !g.verificable ? g.motivo_no_verificable : null,
+      };
+    });
+  Object.assign(resumenTenencias[clave], { filas, total: posiciones.length, error: null });
+  renderResumenTenencias(clave);
+}
+
+function renderResumenTenencias(clave) {
+  const est = resumenTenencias[clave];
+  const body = document.getElementById(`mis-${clave}-body`);
+  const sub = document.getElementById(`mis-${clave}-sub`);
+  if (est.error) {
+    body.innerHTML = `<tr><td colspan="5" class="eventos-vacio">${escapeAttr(est.error)}</td></tr>`;
+    sub.textContent = "";
+    return;
+  }
+  if (!est.filas) return;
+  if (!est.filas.length) {
+    body.innerHTML = `<tr><td colspan="5" class="eventos-vacio">Sin posiciones.</td></tr>`;
+    sub.textContent = "";
+    return;
+  }
+  const { campo, desc } = est.sort;
+  const filas = [...est.filas].sort((a, b) => {
+    const x = a[campo], y = b[campo];
+    if (x == null) return 1;
+    if (y == null) return -1;
+    if (typeof x === "string") return desc ? y.localeCompare(x) : x.localeCompare(y);
+    return desc ? y - x : x - y;
+  });
+  const pesoTop = est.filas.reduce((s, f) => s + (f.peso || 0), 0);
+  sub.textContent = est.total > est.filas.length
+    ? `Top ${est.filas.length} de ${est.total} · ${pesoTop.toFixed(1)}% de la cartera`
+    : `${est.total} posiciones · ${pesoTop.toFixed(1)}% de la cartera`;
+  body.innerHTML = filas.map((f) => {
+    const clase = f.gp_usd == null ? "" : f.gp_usd >= 0 ? " ganancia-positivo" : " ganancia-negativo";
+    const sinGp = `<span class="acc-tenue" title="${escapeAttr(f.motivo || "sin G/P verificable")}">no verificable</span>`;
+    return `
+      <tr>
+        <td><strong>${escapeAttr(f.ticker)}</strong></td>
+        <td class="eventos-monto">${fmtUSD(f.valor)}</td>
+        <td class="eventos-monto">${f.peso == null ? "—" : f.peso.toFixed(1) + "%"}</td>
+        <td class="eventos-monto${clase}">${f.gp_usd == null ? sinGp : (f.gp_usd > 0 ? "+" : "") + fmtUSD(f.gp_usd)}</td>
+        <td class="eventos-monto${clase}">${f.gp_pct == null ? "—" : fmtPct(f.gp_pct)}</td>
+      </tr>`;
+  }).join("");
+  document.querySelectorAll(`.resumen-tenencias-tabla[data-resumen="${clave}"] th[data-sort]`).forEach((th) => {
+    th.classList.toggle("orden-activo", th.dataset.sort === campo);
+    th.dataset.dir = th.dataset.sort === campo ? (desc ? "desc" : "asc") : "";
+  });
+}
+
+function wireResumenTenencias() {
+  document.querySelectorAll(".resumen-tenencias-tabla").forEach((tabla) => {
+    const clave = tabla.dataset.resumen;
+    tabla.querySelectorAll("th[data-sort]").forEach((th) => {
+      th.addEventListener("click", () => {
+        const est = resumenTenencias[clave];
+        const campo = th.dataset.sort;
+        if (est.sort.campo === campo) est.sort.desc = !est.sort.desc;
+        else est.sort = { campo, desc: campo !== "ticker" };
+        renderResumenTenencias(clave);
+      });
+    });
+  });
+  document.querySelectorAll(".resumen-tenencias-ver-todo").forEach((btn) => {
+    btn.addEventListener("click", () => cambiarVista(btn.dataset.vista, btn.dataset.panel));
+  });
+}
+wireResumenTenencias();
 
 function wireRotacionBonos() {
   document.getElementById("rotacion-moneda").addEventListener("change", renderRotacionBonos);
@@ -1644,7 +2071,7 @@ const CALENDARIO_TIPO_LABEL = { interes: "Interés", amortizacion: "Amortizació
 
 function renderCalendarioFlujo(datos) {
   document.getElementById("calendario-subtitulo").textContent =
-    `Próximos 12 meses — promedio USD ${datos.promedio_usd.toFixed(2)}/mes, mes flojo por debajo de USD ${datos.umbral_usd.toFixed(2)} (50% del promedio). Misma fuente que el flujo del Dashboard: bonos, dividendos y alquileres son estimados hasta que la ronda incremental los confirma (* = todavía sin confirmar). "Otros" = interés bancario ya cobrado.`;
+    `Próximos 12 meses — promedio (con amortización) USD ${datos.promedio_usd.toFixed(2)}/mes, mes flojo por debajo de USD ${datos.umbral_usd.toFixed(2)} (50% del promedio). Misma fuente que el flujo del Dashboard: bonos, dividendos y alquileres son estimados hasta que la ronda incremental los confirma (* = todavía sin confirmar). "Otros" = interés bancario ya cobrado.`;
 
   const body = document.getElementById("calendario-body");
   body.innerHTML = datos.serie
@@ -1905,6 +2332,7 @@ function renderTenenciasRv() {
           <td>${chipCubeta(p.cubeta)}</td>
           <td class="eventos-monto">${fmtCantidad(p.cantidad)}</td>
           <td class="eventos-monto">${fmtNum(p.valor_usd, 2)}</td>
+          ${celdasRetorno(p)}
           <td>
             <span class="acc-pct-num">${fmtNum(p.pct_rv, 1)} %</span>${barraConTope(p.pct_rv, tope, escala, superaAlgo)}
             ${superaAlgo ? `<span class="acc-ambar-txt acc-tope-txt" title="${escapeAttr(titleTope)}">${textoTope}</span>` : ""}
@@ -1915,7 +2343,7 @@ function renderTenenciasRv() {
           <td><button type="button" class="rebalanceo-guardar tenencias-cargar-btn" data-ticker="${t}">Cargar</button></td>
         </tr>
         <tr class="tenencias-editor" ${abierto ? "" : "hidden"}>
-          <td colspan="9">
+          <td colspan="12">
             <div class="acc-editor">
               <label>Cubeta
                 <select data-campo="cubeta">${opcionesCubeta(p.cubeta)}</select>
@@ -1936,6 +2364,7 @@ function renderTenenciasRv() {
     `Total renta variable · ${k.n_posiciones} posiciones` +
     (datos.sin_valuar.length ? ` · sin precio (no incluidas): ${datos.sin_valuar.join(", ")}` : "");
   document.getElementById("tenencias-pie-monto").textContent = fmtUsdAr(k.valor_total_usd);
+  armarResumenTenencias("acciones", datos.posiciones, "valor_usd");
 }
 
 function renderCubetasRv() {
@@ -3154,7 +3583,7 @@ function renderSimuladorResultado() {
     e.target.disabled = true;
     try {
       await agregarCandidata(r.ticker, r.cubeta, true);
-      document.getElementById("panel-screener-rv").classList.remove("panel-colapsado");
+      revelar(document.getElementById("panel-screener-rv"));
       document.getElementById("panel-screener-rv").scrollIntoView({ behavior: "smooth" });
       await abrirFicha(r.ticker, true);
     } catch (err) {
@@ -3553,6 +3982,7 @@ document.getElementById("cb-body").addEventListener("click", (ev) => {
   if (!a) return;
   ev.preventDefault();
   evaluarCedearMoneda(a.dataset.ticker);
+  revelar(document.getElementById("panel-cedear-moneda"));
   document.getElementById("panel-cedear-moneda").scrollIntoView({ behavior: "smooth", block: "start" });
 });
 
@@ -4144,6 +4574,7 @@ function wireSimuladorBonos() {
     const pt = e.target.closest(".mercado-curva-punto");
     if (pt) {
       analizarBono(pt.dataset.ticker);
+      revelar(document.getElementById("panel-simulador-bono"));
       document.getElementById("panel-simulador-bono").scrollIntoView({ behavior: "smooth", block: "start" });
     }
   });
@@ -4167,6 +4598,7 @@ function wireSimuladorBonos() {
     const fila = e.target.closest(".mercado-bono-fila");
     if (fila) {
       analizarBono(fila.dataset.ticker);
+      revelar(document.getElementById("panel-simulador-bono"));
       document.getElementById("panel-simulador-bono").scrollIntoView({ behavior: "smooth", block: "start" });
     }
   });
@@ -4444,6 +4876,29 @@ function _indicadorPorId(id) {
   return indicadoresMacro.find((x) => x.id === id);
 }
 
+// v2.69: marcas de precios puntuales (copia de cierre anterior, captura dudosa, reemplazado).
+const NOMBRE_MARCA_PRECIO = {
+  copia_cierre_anterior: "copia de cierre anterior",
+  captura_dudosa: "captura dudosa",
+  reemplazado: "reemplazado",
+};
+
+function _textoMarcasPrecio(marcas) {
+  if (!marcas || !marcas.length) return "";
+  const partes = marcas.map((m) => `${m.ticker.replace("USD_", "")}: ${NOMBRE_MARCA_PRECIO[m.marca] || m.marca}`);
+  const titulo = marcas.map((m) => `${m.ticker} ${m.marca}: ${m.detalle}`).join("\n");
+  return ` · <span class="macro-marca-precio" title="${escapeAttr(titulo)}">⚠ ${escapeAttr(partes.join(", "))}</span>`;
+}
+
+function _listaMarcasSerie(puntos) {
+  const marcados = puntos.filter((p) => p.marcas && p.marcas.length);
+  if (!marcados.length) return "";
+  const items = marcados.map((p) => p.marcas.map((m) =>
+    `<li>${fechaCorta(p.fecha)} · ${escapeAttr(m.ticker)} · ${escapeAttr(NOMBRE_MARCA_PRECIO[m.marca] || m.marca)}: ${escapeAttr(m.detalle)}</li>`,
+  ).join("")).join("");
+  return `<details class="macro-marcas-serie"><summary>⚠ ${marcados.length} punto(s) con precio marcado</summary><ul>${items}</ul></details>`;
+}
+
 async function _fetchSerieIndicador(ind, completo) {
   let url = `/api/indicadores-macro/${encodeURIComponent(ind.id)}/serie`;
   if (!completo) {
@@ -4496,6 +4951,7 @@ async function cargarYRenderizarHistorico(id) {
       ${toggleRangoBtn}
     </div>
     <svg class="macro-chart-svg macro-chart-indicador" viewBox="0 0 800 140" preserveAspectRatio="none"></svg>
+    ${_listaMarcasSerie(puntos)}
   `;
   if (!puntos.length) {
     chartEl.querySelector(".macro-chart-header").insertAdjacentHTML(
@@ -4554,8 +5010,62 @@ function _detalleIndicador(ind) {
     }
     return partes.join("<br>");
   }
+  // v2.71: control del DXY (Yahoo) contra el recalculado con la H.10 de la Fed.
+  if (ind.id === "dxy") {
+    const dif = `${d.desvio_pct >= 0 ? "+" : ""}${d.desvio_pct.toFixed(2).replace(".", ",")}%`;
+    const texto = `control H.10 (${fechaCorta(d.control_fecha)}): ${d.dxy_h10.toFixed(2).replace(".", ",")} · diferencia ${dif}`;
+    return d.aviso ? `<span class="macro-aviso">⚠ ${texto}: más de 0,5 %, revisar la fuente</span>` : texto;
+  }
+  // v2.72: trayectoria esperada de la Fed y diferencial de tasas.
+  const num2 = (v) => v.toFixed(2).replace(".", ",");
+  if (ind.id === "descuento_fed_2y") {
+    const partes = [`<strong>${d.regimen}</strong>`];
+    if (d.ust_2y != null && d.effr != null) partes.push(`UST 2a ${num2(d.ust_2y)}% − EFFR ${num2(d.effr)}%`);
+    return partes.join(" · ");
+  }
+  if (ind.id === "diferencial_tasas_dxy") {
+    const nombres = { tasa_bce: "BCE", tasa_boj: "BoJ", tasa_boe: "BoE", tasa_boc: "BoC", tasa_riksbank: "Riksbank", tasa_snb: "SNB" };
+    const resto = Object.entries(d.tasas).map(([k, v]) => `${nombres[k]} ${num2(v)}`).join(" · ");
+    return `Fed ${num2(d.fed)}% − resto ${num2(d.promedio_resto)}% (${fechaCorta(d.fecha)})<br>${resto}`;
+  }
+  if (ind.id === "fed_subas_6m") {
+    const filas = d.reuniones.map((r) =>
+      `${fechaCorta(r.reunion)}: tasa ${num2(r.tasa_implicita_post)}% · suba ${r.prob_suba.toFixed(1).replace(".", ",")}% · sin cambio ${r.prob_sin_cambio.toFixed(1).replace(".", ",")}% · baja ${r.prob_baja.toFixed(1).replace(".", ",")}% · más probable ${r.mas_probable}`);
+    const cal = d.calendario === "oficial" ? "" : " · calendario de respaldo (la página de la Fed no respondió)";
+    return `rueda CME ${fechaCorta(d.rueda)}, EFFR ${num2(d.effr)}%${cal}<br>${filas.join("<br>")}`;
+  }
+  if (ind.id === "fed_dot_fin_anio") {
+    const partes = [`edición ${fechaCorta(d.edicion)}: fin de ${d.anio}`];
+    if (d.anio_sig_valor != null) partes.push(`fin de ${d.anio + 1}: ${num2(d.anio_sig_valor)}%`);
+    if (d.prox_reunion_fomc) {
+      const sep = d.prox_reunion_con_sep === true ? " (con proyecciones)" : d.prox_reunion_con_sep === false ? " (sin proyecciones)" : "";
+      partes.push(`próx. FOMC ${fechaCorta(d.prox_reunion_fomc)}${sep}`);
+    }
+    if (d.prox_sep_fomc && d.prox_sep_fomc !== d.prox_reunion_fomc) partes.push(`próximas proyecciones ${fechaCorta(d.prox_sep_fomc)}`);
+    return partes.join(" · ");
+  }
+  if (ind.id === "tasa_real_ex_ante_ars") {
+    return `${fechaCorta(d.mes)}: TAMAR ${pctPlano(d.tamar_tea_promedio)} TEA (promedio de ${d.ruedas} ruedas) · REM 12m ${pctPlano(d.rem_inflacion_12m)}`;
+  }
   if (ind.id === "ccl_mep_brecha_pct") {
-    return `MEP ${d.mep.toLocaleString("es-AR")} · CCL ${d.ccl.toLocaleString("es-AR")}`;
+    return `MEP ${d.mep.toLocaleString("es-AR")} · CCL ${d.ccl.toLocaleString("es-AR")}${_textoMarcasPrecio(d.marcas)}`;
+  }
+  // v2.70: flujos de dolares (convicción A1).
+  const musd = (v) => `${Math.round(v).toLocaleString("es-AR")} M`;
+  if (ind.id === "cc_cambiaria_prom3m_musd" || ind.id === "personas_compras_netas_prom3m_musd") {
+    return `último mes (${fechaCorta(d.mes)}): ${musd(d.valor_mes)}`;
+  }
+  if (ind.id === "balanza_energetica_musd" || ind.id === "saldo_comercial_musd") {
+    const que = ind.id === "balanza_energetica_musd" ? ["expo. CyE", "impo. CyL"] : ["exportaciones", "importaciones"];
+    return `${que[0]} ${musd(d.exportaciones)} − ${que[1]} ${musd(d.importaciones)} (${fechaCorta(d.mes)})`;
+  }
+  if (ind.id === "balanza_energetica_12m_musd" || ind.id === "saldo_comercial_12m_musd") {
+    return `${fechaCorta(d.desde)} a ${fechaCorta(d.hasta)}`;
+  }
+  // v2.69: brechas contra el oficial, con el mismo MEP que la CCL/MEP.
+  if (ind.id === "brecha_minorista_mep_pct" || ind.id === "brecha_mayorista_mep_pct") {
+    const nombre = d.tipo_oficial === "minorista" ? "oficial minorista" : "A3500";
+    return `MEP ${d.mep.toLocaleString("es-AR")} · ${nombre} ${d.oficial.toLocaleString("es-AR")}${_textoMarcasPrecio(d.marcas)}`;
   }
   if (ind.id === "prima_riesgo_acciones") {
     return `rendimiento de ganancias ${pctPlano(d.rendimiento_ganancias, 2)} (P/E ${d.pe_forward.toLocaleString("es-AR")}) − TIPS ${pctPlano(d.tips_10y, 2)}`;
@@ -4749,6 +5259,76 @@ function _marcaEstado(ind) {
   return ` <span class="macro-item-estado${est !== "manual" ? " macro-item-estado-alerta" : ""}" title="${escapeAttr(titulo)}">${alerta}${escapeAttr(texto)}</span>${caminos}`;
 }
 
+// ============================================================
+// Sistema de alerta temprana de la deuda (KLR, v2.73, Comite 004 punto 6):
+// marca 🔔D (dolares) / 🔔P (precios) en los 6 testigos, su linea en el
+// detalle (aparte del semaforo) y el nivel en el bloque del comite.
+let alertaKlr = null;   // ultima respuesta de GET /api/alerta-klr (estado + cierres mensuales)
+const _MESES_KLR = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+
+function _mesKlr(iso) {
+  const [y, m] = iso.split("-");
+  return `${_MESES_KLR[parseInt(m, 10) - 1]}-${y.slice(2)}`;
+}
+
+// El umbral KLR con su propia precision (1.707,9; 91,84), no con los decimales de la tarjeta.
+function _fmtUmbralKlr(v, ind, transformacion) {
+  const dec = Math.min(2, (String(v).split(".")[1] || "").length);
+  const signo = transformacion === "cambio_3p" && v > 0 ? "+" : "";
+  return signo + _fmtNum(v, dec) + ((ind && SUFIJO_UNIDAD[ind.unidad]) || "");
+}
+
+// Lo que se compara con el umbral: el valor, o (cambio_3p) el cambio en 3 meses junto al nivel.
+function _valorTestigoKlr(k, ind) {
+  const fmtV = (v) => (ind ? fmtValorIndicador(v, ind) : _fmtNum(v, 2));
+  if (k.transformacion === "cambio_3p") {
+    const cambio = k.valor == null ? "—" : (ind ? fmtDeltaIndicador(k.valor, ind) : _fmtNum(k.valor, 2));
+    return `cambio en 3 meses ${cambio}${k.nivel != null ? ` (nivel ${fmtV(k.nivel)})` : ""}`;
+  }
+  return fmtV(k.valor);
+}
+
+function _estadoTestigoTexto(k) {
+  if (k.prendido === null || k.prendido === undefined) return k.motivo || "sin dato";
+  return k.prendido ? (k.cuenta_para_nivel ? "prendido" : "prendido (no cuenta para el nivel)") : "apagado";
+}
+
+function _marcaKlr(ind) {
+  const k = ind.klr;
+  if (!k) return "";
+  const clase = k.prendido ? " macro-item-klr-prendido" : (k.prendido == null ? " macro-item-klr-sindato" : "");
+  const titulo = `Alerta temprana (KLR), familia ${k.familia_texto}: testigo ${_estadoTestigoTexto(k)}`;
+  return ` <span class="macro-item-klr${clase}" title="${escapeAttr(titulo)}">${k.marca}</span>`;
+}
+
+function _detalleKlr(ind) {
+  const k = ind.klr;
+  if (!k) return "";
+  const dato = k.fecha ? ` (dato ${_fechaDato({ fecha: k.fecha, frecuencia: ind.frecuencia })}: ${_valorTestigoKlr(k, ind)})` : "";
+  const regla = k.transformacion === "cambio_3p" ? "cambio en 3 meses " : "";
+  const partes = [`familia ${k.familia_texto}`, `umbral KLR: ${regla}${k.signo} ${_fmtUmbralKlr(k.umbral, ind, k.transformacion)}`,
+    `ruido/señal ${_fmtNum(k.ruido_senal, 2)}`, `testigo hoy: <strong>${escapeAttr(_estadoTestigoTexto(k))}</strong>${escapeAttr(dato)}`];
+  return `<p class="macro-item-klr-detalle">${k.marca} Alerta temprana (KLR): ${partes.join(" · ")}`
+    + `${k.nota ? `<br><em>${escapeAttr(k.nota)}</em>` : ""}</p>`;
+}
+
+function _bloqueKlr(indicadores) {
+  const e = alertaKlr && alertaKlr.estado;
+  if (!e) return "";
+  const porId = new Map(indicadores.map((i) => [i.id, i]));
+  const link = (t) => `<a href="#" class="macro-vencido-link" data-ind-id="${t.indicador_id}">${escapeAttr(t.nombre)}</a>`;
+  const valor = (t) => _valorTestigoKlr(t, porId.get(t.indicador_id));
+  const prendidos = e.testigos.filter((t) => t.prendido).map((t) =>
+    `<li>${t.marca} ${link(t)} — ${escapeAttr(valor(t))} (umbral ${t.signo} ${escapeAttr(_fmtUmbralKlr(t.umbral, porId.get(t.indicador_id), t.transformacion))})${t.cuenta_para_nivel ? "" : " · <em>no cuenta para el nivel</em>"}</li>`).join("");
+  const sinDato = e.testigos.filter((t) => t.prendido == null).map((t) => `${t.marca} ${escapeAttr(t.nombre)}`);
+  const cierres = (e.cierres || []).map((c) => `${_mesKlr(c.mes + "-01")}: ${c.nivel_base == null ? "sin registro" : `Nivel ${c.nivel_base}`}${c.origen === "reconstruido" ? " (reconstruido)" : ""}`);
+  return `
+      <p class="macro-calendario-sub macro-klr-nivel macro-klr-nivel-${e.nivel}">Alerta temprana (KLR): <strong>Nivel ${e.nivel}</strong> — ${escapeAttr(e.texto)}</p>
+      ${prendidos ? `<ul>${prendidos}</ul>` : `<p class="macro-calendario-sub">Ningún testigo prendido.</p>`}
+      ${sinDato.length ? `<p class="macro-calendario-sub">Sin dato vigente: ${sinDato.join(", ")}.</p>` : ""}
+      <p class="macro-calendario-sub">Cierres (base del Nivel 3): ${escapeAttr(cierres.join(" · "))}.</p>`;
+}
+
 // Bloque "Calendario de datos" (v2.52, absorbe "Datos vencidos"): (a) lo que
 // hay que mirar (vencido, estado distinto de al dia, o un camino con error) y
 // (b) lo que sale en los proximos 7 dias, sin las diarias. Misma regla que GET /api/calendario-datos.
@@ -4765,7 +5345,8 @@ function _bloqueCalendario(indicadores) {
     .filter((i) => i.proxima_actualizacion && i.frecuencia !== "diaria"
       && i.proxima_actualizacion >= hoyIso && i.proxima_actualizacion <= limiteIso)
     .sort((a, b) => a.proxima_actualizacion.localeCompare(b.proxima_actualizacion));
-  if (!problemas.length && !proximos.length) return "";
+  const klr = _bloqueKlr(indicadores);
+  if (!problemas.length && !proximos.length && !klr) return "";
   const link = (i) => `<a href="#" class="macro-vencido-link" data-ind-id="${i.id}">${escapeAttr(i.nombre)}</a>`;
   const filasProblemas = problemas.map((i) => {
     const partes = [`dato: ${i.fecha ? _fechaDato(i) : "—"}`];
@@ -4780,6 +5361,7 @@ function _bloqueCalendario(indicadores) {
   return `
     <div class="macro-vencidos">
       <p class="macro-vencidos-titulo">Calendario de datos</p>
+      ${klr}
       ${problemas.length ? `<p class="macro-calendario-sub">Para revisar (${problemas.length}): con el dato vencido los umbrales no se evalúan.</p><ul>${filasProblemas}</ul>` : ""}
       ${proximos.length ? `<p class="macro-calendario-sub">Salen en los próximos 7 días (${proximos.length}; ~ = estimada):</p><ul>${filasProximos}</ul>` : ""}
     </div>`;
@@ -4807,13 +5389,14 @@ function _macroCard(ind) {
   return `
     <div class="macro-item${ind.umbral_cruzado ? " macro-item-cruzado" : ""}${ind.dato_vencido ? " macro-item-vencido" : ""}${abierto || editando ? " macro-item-expandido" : ""}" data-ind-id="${ind.id}">
       <div class="macro-item-cabecera">
-        <p class="macro-item-label" title="${escapeAttr(`${ind.fuente} — ${ind.serie_origen}`)}">${_puntoSemaforo(ind)}${escapeAttr(ind.nombre)}</p>
+        <p class="macro-item-label" title="${escapeAttr(`${ind.fuente} — ${ind.serie_origen}`)}">${_puntoSemaforo(ind)}${escapeAttr(ind.nombre)}${_marcaKlr(ind)}</p>
         <button type="button" class="macro-item-editar" data-ind-id="${ind.id}" title="Escribir umbral, objetivo o nota">✎</button>
       </div>
       <p class="macro-item-valor">${fmtValorIndicador(ind.valor, ind)}${_badgesUmbral(ind)}${_marcaObjetivo(ind)}${_marcaVencido(ind)}${_marcaEstado(ind)}</p>
       ${deltas}
       ${pctil}
       ${detalle ? `<p class="macro-item-detalle">${detalle}</p>` : ""}
+      ${_detalleKlr(ind)}
       ${_anotacionResumen(ind)}
       ${_lineaActualizacion(ind)}
       ${hist}
@@ -4922,6 +5505,7 @@ function wireMaquina() {
       cambiarVista("dashboard");
       const destino = document.querySelector(`#panel-tesis-cartera .tesis-card[data-id="${link.dataset.id}"]`)
         || document.getElementById("panel-tesis-cartera");
+      revelar(destino);
       destino.scrollIntoView({ behavior: "smooth", block: "center" });
       return;
     }
@@ -4971,9 +5555,76 @@ function wireMaquina() {
   });
 }
 
-function _macroSeccion(titulo, items) {
-  if (!items.length) return "";
-  return `<h3 class="macro-seccion-titulo">${titulo}</h3>${items.join("")}`;
+// Claves de localStorage del plegado (paneles y secciones macro). Sufijo _v2
+// desde el deploy del 2026-12-01: los estados por defecto se aplican una vez
+// aunque el navegador tenga guardado el estado del esquema anterior; las claves
+// viejas se borran al cargar. Se guarda solo lo que difiere del defecto (asi
+// "Restablecer vista" = borrar las claves de la solapa).
+const CLAVE_PANEL = "panel-colapsado_v2:";
+const CLAVE_SECCION_MACRO = "macro-seccion_v2:";
+try {
+  Object.keys(localStorage)
+    .filter((k) => k.startsWith("panel-colapsado:") || k.startsWith("macro-seccion:"))
+    .forEach((k) => localStorage.removeItem(k));
+} catch { }
+
+function guardarPlegado(clave, plegado, plegadoPorDefecto) {
+  try {
+    if (plegado === plegadoPorDefecto) localStorage.removeItem(clave);
+    else localStorage.setItem(clave, plegado ? "1" : "0");
+  } catch { }
+}
+
+// Secciones plegables (2026-12-01, 90 tiles = 18 pantallas): cada seccion es
+// un <details> con su propia grilla; el estado abierto/cerrado queda en
+// localStorage por titulo (CLAVE_SECCION_MACRO + titulo = "1" plegada / "0"
+// abierta, mismo sentido que los paneles; solo los desvios del defecto). Sin nada
+// guardado, abiertas solo las de MACRO_SECCIONES_ABIERTAS. El resumen muestra
+// cuantos tiles cruzaron el umbral: una seccion plegada no esconde una alerta.
+const MACRO_SECCIONES_ABIERTAS = new Set(["Argentina — Financiero/Cambiario", "Global — Tasas"]);
+
+function idSeccionMacro(titulo) {
+  return "macro-sec-" + titulo.normalize("NFD").replace(/[̀-ͯ]/g, "")
+    .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+function seccionMacroAbierta(titulo) {
+  try {
+    const v = localStorage.getItem(CLAVE_SECCION_MACRO + titulo);
+    if (v !== null) return v === "0";  // "1" = plegada
+  } catch { }
+  return MACRO_SECCIONES_ABIERTAS.has(titulo);
+}
+
+function _macroSeccion(titulo, inds) {
+  if (!inds.length) return "";
+  const alertas = inds.filter((i) => i.umbral_cruzado).length;
+  const marca = alertas ? ` <span class="macro-seccion-alertas">· ${alertas} con alerta</span>` : "";
+  return `
+    <details class="macro-seccion" id="${idSeccionMacro(titulo)}" data-seccion="${escapeAttr(titulo)}"${seccionMacroAbierta(titulo) ? " open" : ""}>
+      <summary class="macro-seccion-titulo">${escapeAttr(titulo)} <span class="macro-seccion-n">(${inds.length})</span>${marca}</summary>
+      <div class="macro-grid">${inds.map(_macroCard).join("")}</div>
+    </details>`;
+}
+
+function renderIndiceMacro(secciones) {
+  document.getElementById("macro-indice").innerHTML = [...secciones].map(([titulo, inds]) => {
+    const alertas = inds.filter((i) => i.umbral_cruzado).length;
+    const abierta = seccionMacroAbierta(titulo);
+    return `<button type="button" class="mercado-chip macro-indice-chip${abierta ? " abierta" : ""}" data-destino="${idSeccionMacro(titulo)}"
+      title="${alertas ? `${alertas} con alerta` : "sin alertas"}">${escapeAttr(titulo)} <span class="mercado-chip-n">${inds.length}</span>${alertas ? `<span class="macro-indice-alerta">●</span>` : ""}</button>`;
+  }).join("");
+}
+
+// Abre lo plegado que contiene a `el` antes de saltar a el: <details> (secciones
+// macro) y paneles plegados (incluido el propio `el` si es un panel).
+function revelar(el) {
+  for (let d = el?.closest("details:not([open])"); d; d = d.parentElement?.closest("details:not([open])")) {
+    d.open = true;
+  }
+  for (let p = el?.closest(".panel.panel-colapsado"); p; p = p.parentElement?.closest(".panel.panel-colapsado")) {
+    fijarColapsoPanel(p, false);
+  }
 }
 
 function renderMacroPanel(indicadores) {
@@ -4981,18 +5632,38 @@ function renderMacroPanel(indicadores) {
   const secciones = new Map();       // en el orden del catalogo (`orden`)
   for (const ind of indicadores) {
     if (!secciones.has(ind.seccion)) secciones.set(ind.seccion, []);
-    secciones.get(ind.seccion).push(_macroCard(ind));
+    secciones.get(ind.seccion).push(ind);
   }
   const html = _bloqueCalendario(indicadores)
-    + [...secciones].map(([titulo, items]) => _macroSeccion(escapeAttr(titulo), items)).join("");
+    + [...secciones].map(([titulo, inds]) => _macroSeccion(titulo, inds)).join("");
   document.getElementById("macro-grid").innerHTML =
     html || `<p class="eventos-vacio">Sin indicadores en el catálogo todavía (correr migrar_v239_indicadores_macro.py).</p>`;
+  renderIndiceMacro(secciones);
   for (const id of macroHistoricoState.abiertos) cargarYRenderizarHistorico(id);
 }
 
+// Guardar el estado al abrir/cerrar (el evento toggle no burbujea: captura).
+document.getElementById("macro-grid").addEventListener("toggle", (e) => {
+  const d = e.target;
+  if (!d.matches?.("details.macro-seccion")) return;
+  guardarPlegado(CLAVE_SECCION_MACRO + d.dataset.seccion, !d.open, !MACRO_SECCIONES_ABIERTAS.has(d.dataset.seccion));
+  document.querySelector(`.macro-indice-chip[data-destino="${d.id}"]`)?.classList.toggle("abierta", d.open);
+}, true);
+
+document.getElementById("macro-indice").addEventListener("click", (e) => {
+  const chip = e.target.closest(".macro-indice-chip");
+  if (!chip) return;
+  const sec = document.getElementById(chip.dataset.destino);
+  if (!sec) return;
+  sec.open = true;
+  sec.scrollIntoView({ block: "start" });
+});
+
 async function recargarIndicadoresMacro() {
-  const resp = await fetch("/api/indicadores-macro");
+  const [resp, respKlr] = await Promise.all([fetch("/api/indicadores-macro"), fetch("/api/alerta-klr").catch(() => null)]);
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  // La alerta KLR es un agregado: si falla, el panel sale igual sin el bloque.
+  alertaKlr = respKlr && respKlr.ok ? await respKlr.json() : null;
   renderMacroPanel(await resp.json());
   // Los colores de los semaforos salen de las anotaciones: se recalculan juntos.
   try {
@@ -5009,8 +5680,9 @@ function wireMacroPanel() {
     const linkVencido = e.target.closest(".macro-vencido-link");
     if (linkVencido) {
       e.preventDefault();
-      grid.querySelector(`.macro-item[data-ind-id="${linkVencido.dataset.indId}"]`)
-        ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      const tile = grid.querySelector(`.macro-item[data-ind-id="${linkVencido.dataset.indId}"]`);
+      revelar(tile);  // su seccion puede estar plegada
+      tile?.scrollIntoView({ behavior: "smooth", block: "center" });
       return;
     }
     const btnRango = e.target.closest(".macro-chart-rango-btn");
@@ -5399,6 +6071,48 @@ function renderBonosSensibilidadCategoria(datos) {
 // cargar() antes de las bitacoras.
 let INDICADOR_UMBRAL_LABEL = {};
 let INDICADOR_UMBRAL_OPCIONES = "";
+// Indicadores de CARTERA (2026-12-08, alarmas_cartera.py): solo en el
+// selector de la tesis de cartera; salen de GET /api/indicadores-cartera.
+let INDICADOR_CARTERA_OPCIONES = "";
+
+function cargarCatalogoCartera(catalogo) {
+  for (const c of catalogo) INDICADOR_UMBRAL_LABEL[c.id] = `${c.nombre} (${c.unidad})`;
+  INDICADOR_CARTERA_OPCIONES = `<optgroup label="Cartera">${catalogo
+    .map((c) => `<option value="${c.id}">${escapeAttr(INDICADOR_UMBRAL_LABEL[c.id])}</option>`).join("")}</optgroup>`;
+}
+
+// Bloque «Alarmas de la cartera» de la tarjeta de la tesis de cartera
+// (2026-12-08): los umbrales `cartera_*` siempre a la vista, con su valor
+// actual y el desglose; los macro siguen en «Umbrales de monitoreo».
+function _fmtAlarmaValor(v, unidad) {
+  if (v == null) return "sin dato";
+  if (unidad === "trimestres") return `${v} trimestre${v === 1 ? "" : "s"}`;
+  return `${v.toLocaleString("es-AR", { maximumFractionDigits: 1 })} %`;
+}
+
+function _fmtAlarmaUmbral(u) {
+  if (u.unidad === "trimestres") return `alarma con ${u.valor_umbral + 1} o más`;
+  const op = u.operador === "mayor_que" ? (u.inclusivo ? "≥" : ">") : (u.inclusivo ? "≤" : "<");
+  return `alarma ${op} ${u.valor_umbral.toLocaleString("es-AR")} %`;
+}
+
+function renderAlarmasCartera(umbrales) {
+  const filas = (umbrales || []).filter((u) => u.de_cartera);
+  if (!filas.length) return "";
+  return `
+    <div class="tesis-alarmas">
+      <div class="tesis-alarmas-titulo">Alarmas de la cartera</div>
+      ${filas.map((u) => `
+        <div class="tesis-alarma${u.cruzado ? " tesis-alarma-cruzada" : ""}">
+          <span class="tesis-alarma-icono">${u.cruzado ? "⚠️" : "✓"}</span>
+          <span class="tesis-alarma-nombre">${escapeAttr(u.nombre)}</span>
+          <span class="tesis-alarma-valor">${_fmtAlarmaValor(u.valor_actual, u.unidad)}</span>
+          <span class="tesis-alarma-umbral">${_fmtAlarmaUmbral(u)}</span>
+          ${u.detalle ? `<div class="tesis-alarma-detalle">${escapeAttr(u.detalle)}</div>` : ""}
+          ${u.cruzado ? `<div class="tesis-alarma-accion">→ ${escapeAttr(u.accion)}</div>` : ""}
+        </div>`).join("")}
+    </div>`;
+}
 
 function cargarCatalogoUmbrales(catalogo) {
   INDICADOR_UMBRAL_LABEL = Object.fromEntries(catalogo.map((c) => [c.id, `${c.nombre} (${c.unidad})`]));
@@ -5413,6 +6127,7 @@ function cargarCatalogoUmbrales(catalogo) {
 
 function crearBitacoraTesis(config) {
   const { prefix, apiBase, conTicker, tesisTabla, conContenedorCobro } = config;
+  const conRevision = tesisTabla === "cartera"; // proxima_revision + alarmas de cartera (v2.74)
   const id = (sufijo) => `${prefix}-${sufijo}`;
   const el = (sufijo) => document.getElementById(id(sufijo));
 
@@ -5446,9 +6161,12 @@ function crearBitacoraTesis(config) {
     const resp = await fetch(`/api/umbrales-cruzados?tesis_tabla=${tesisTabla}`);
     const todos = await resp.json();
     estado.umbralesCruzadosCount = {};
+    estado.umbralesPorTesis = {}; // la misma respuesta trae la evaluacion completa de cada tesis
     for (const u of todos) {
+      (estado.umbralesPorTesis[u.tesis_id] ||= []).push(u);
       if (u.cruzado) estado.umbralesCruzadosCount[u.tesis_id] = (estado.umbralesCruzadosCount[u.tesis_id] || 0) + 1;
     }
+    for (const t of estado.data) estado.umbralesPorTesis[t.id] ||= [];
   }
 
   function renderUmbralesBlock(t) {
@@ -5467,7 +6185,7 @@ function crearBitacoraTesis(config) {
         return `
         <div class="umbral-fila${u.cruzado ? " umbral-cruzado" : ""}">
           <span class="umbral-texto">
-            ${u.cruzado ? "⚠️ " : ""}<strong>${INDICADOR_UMBRAL_LABEL[u.indicador] || u.indicador}</strong>
+            ${u.cruzado ? "⚠️ " : ""}<strong>${INDICADOR_UMBRAL_LABEL[u.indicador] || u.nombre || u.indicador}</strong>
             ${u.operador === "mayor_que" ? "&gt;" : "&lt;"} ${u.valor_umbral}${actualStr}
             → ${escapeAttr(u.accion)}
           </span>
@@ -5482,7 +6200,7 @@ function crearBitacoraTesis(config) {
       <div class="tesis-umbrales" data-tesis-id="${t.id}" ${abierto ? "" : "hidden"}>
         <div class="tesis-umbrales-lista">${listaHtml}</div>
         <form class="tesis-umbral-form" data-tesis-id="${t.id}">
-          <select class="umbral-form-indicador">${INDICADOR_UMBRAL_OPCIONES}</select>
+          <select class="umbral-form-indicador">${conRevision ? INDICADOR_CARTERA_OPCIONES : ""}${INDICADOR_UMBRAL_OPCIONES}</select>
           <select class="umbral-form-operador">
             <option value="menor_que">&lt; menor que</option>
             <option value="mayor_que">&gt; mayor que</option>
@@ -5558,6 +6276,12 @@ function crearBitacoraTesis(config) {
         ? `<span class="tesis-card-alerta" title="Desplegá 'Umbrales de monitoreo' para el detalle">⚠️ ${nCruzados} umbral${nCruzados > 1 ? "es" : ""} cruzado${nCruzados > 1 ? "s" : ""}</span>`
         : "";
       const riesgos = t.riesgos ? `<p class="tesis-card-riesgos"><strong>Riesgos:</strong> ${escapeAttr(t.riesgos)}</p>` : "";
+      // Proxima revision (v2.74): marcada cuando la fecha ya paso (solo si la tesis sigue vigente).
+      const revisionVencida = conRevision && t.proxima_revision && t.estado === "vigente" && t.proxima_revision < hoyLocalISO();
+      const revisionBadge = conRevision && t.proxima_revision
+        ? `<span class="tesis-card-revision${revisionVencida ? " revision-vencida" : ""}" title="${revisionVencida ? "La fecha de revisión ya pasó" : "Fecha de la próxima revisión"}">${revisionVencida ? "⏰ Revisión vencida: " : "Próxima revisión: "}${fechaCorta(t.proxima_revision)}</span>`
+        : "";
+      const alarmas = conRevision ? renderAlarmasCartera(estado.umbralesPorTesis[t.id]) : "";
       const contenedorCobro = conContenedorCobro && t.contenedor_cobro
         ? `<p class="tesis-card-riesgos"><strong>Cobro en:</strong> ${escapeAttr(t.contenedor_cobro)}</p>` : "";
       const reflexion = t.reflexion_final
@@ -5572,6 +6296,7 @@ function crearBitacoraTesis(config) {
             <span class="tesis-card-fecha">${fechaCorta(t.fecha)}</span>
             ${convBadge}
             ${estadoBadge}
+            ${revisionBadge}
             ${alertaBadge}
             <div class="tesis-card-acciones">
               <button type="button" class="tesis-btn-editar" data-id="${t.id}">Editar</button>
@@ -5580,6 +6305,7 @@ function crearBitacoraTesis(config) {
             </div>
           </div>
           <p class="tesis-card-texto">${escapeAttr(t.tesis)}</p>
+          ${alarmas}
           ${riesgos}
           ${contenedorCobro}
           ${reflexion}
@@ -5605,6 +6331,7 @@ function crearBitacoraTesis(config) {
       el("form-ticker").value = "";
     }
     if (conContenedorCobro) el("form-contenedor-cobro").value = "";
+    if (conRevision) el("form-proxima-revision").value = "";
     el("form-fecha").value = new Date().toISOString().slice(0, 10);
     el("form-conviccion").value = "";
     el("form-tesis").value = "";
@@ -5626,6 +6353,7 @@ function crearBitacoraTesis(config) {
       el("form-ticker").value = t.ticker || "";
     }
     if (conContenedorCobro) el("form-contenedor-cobro").value = t.contenedor_cobro || "";
+    if (conRevision) el("form-proxima-revision").value = t.proxima_revision || "";
     el("form-fecha").value = t.fecha;
     el("form-conviccion").value = t.conviccion || "";
     el("form-tesis").value = t.tesis;
@@ -5633,6 +6361,7 @@ function crearBitacoraTesis(config) {
     el("form-guardar-btn").textContent = "Guardar cambios";
     el("form-cancelar-btn").hidden = false;
     el("form-error").hidden = true;
+    revelar(document.getElementById(`panel-${prefix}`));
     document.getElementById(`panel-${prefix}`).scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
@@ -5685,6 +6414,8 @@ function crearBitacoraTesis(config) {
       };
       if (conTicker) body.ticker = ticker;
       if (conContenedorCobro) body.contenedor_cobro = el("form-contenedor-cobro").value.trim() || null;
+      // "" borra la fecha al editar; al crear, sin fecha = null
+      if (conRevision) body.proxima_revision = el("form-proxima-revision").value || (el("form-id").value ? "" : null);
 
       const idEditando = el("form-id").value;
       try {
@@ -6099,7 +6830,13 @@ function wireRealEstateForms() {
 // Menu superior: Dashboard / Analisis (Epica 11, 2026-09-07)
 // ============================================================
 
-function cambiarVista(vista) {
+let vistaActual = "dashboard";
+
+// destinoId (2026-12-01): panel al que saltar despues de cambiar de solapa
+// (torta y tarjetas resumen). Sin destino, la solapa nueva arranca arriba: con
+// el menu fijo se cambia de solapa desde cualquier altura de la pagina.
+function cambiarVista(vista, destinoId = null) {
+  vistaActual = vista;
   document.getElementById("vista-dashboard").classList.toggle("hidden", vista !== "dashboard");
   document.getElementById("vista-indicadores-macro").classList.toggle("hidden", vista !== "indicadores-macro");
   document.getElementById("vista-analisis-bonos").classList.toggle("hidden", vista !== "analisis-bonos");
@@ -6109,6 +6846,15 @@ function cambiarVista(vista) {
   document.querySelectorAll("#menu-superior button").forEach((b) => {
     b.classList.toggle("activo", b.dataset.vista === vista);
   });
+  renderMenuPatrimonio();
+  actualizarBotonRestablecer();
+  const destino = destinoId && document.getElementById(destinoId);
+  if (destino) {
+    revelar(destino); // un panel plegado se abre: si se salta a el es para verlo
+    destino.scrollIntoView({ block: "start" });
+  } else {
+    window.scrollTo(0, 0);
+  }
 }
 
 document.getElementById("menu-superior").addEventListener("click", (e) => {
@@ -6138,28 +6884,167 @@ marcarMenuConMas();
 // datos del fetch, se wirea apenas carga el HTML.
 // ============================================================
 
+// 2026-12-01 (ticket de plegado): en Dashboard, Bonos y Acciones TODOS los
+// paneles se pliegan (el boton se agrega solo a la cabecera que no lo tiene) y,
+// sin nada guardado en localStorage, arrancan abiertos solo los de
+// PANELES_ABIERTOS_DEFECTO; el resto, plegado. Lo que el usuario abrio o
+// plego a mano (CLAVE_PANEL + id) manda sobre el defecto.
+const VISTAS_CON_PLEGADO = ["vista-dashboard", "vista-analisis-bonos", "vista-analisis-acciones"];
+const PANELES_ABIERTOS_DEFECTO = new Set([
+  // Dashboard
+  "panel-composicion", "panel-ganancia", "panel-flujo", "panel-mis-bonos", "panel-mis-acciones", "panel-rendimiento",
+  // Bonos
+  "panel-bonos-categorias", "panel-bonos-sensibilidad", "panel-rotacion", "panel-calendario", "panel-breakeven", "panel-tesis-bonos",
+  // Acciones
+  "panel-tenencias-rv", "panel-cubetas-rv", "panel-alertas-rv", "panel-rebalanceo", "panel-concentracion-rv", "panel-tesis-acciones",
+]);
+const NO_PLEGABLES = new Set(["ficha-rv"]); // se abre por codigo al elegir un ticker
+
 function aplicarColapsoPanel(panelEl, colapsado) {
   panelEl.classList.toggle("panel-colapsado", colapsado);
   const btn = panelEl.querySelector(".panel-toggle");
-  if (btn) btn.textContent = colapsado ? "▸" : "▾";
+  if (btn) {
+    btn.textContent = colapsado ? "▸" : "▾";
+    btn.setAttribute("aria-expanded", String(!colapsado));
+  }
+}
+
+// Aplica y guarda. Rendimiento mide su ancho al dibujar: dibujado plegado
+// quedaria en el minimo, asi que se redibuja al abrirlo.
+function fijarColapsoPanel(panelEl, colapsado) {
+  aplicarColapsoPanel(panelEl, colapsado);
+  guardarPlegado(CLAVE_PANEL + panelEl.id, colapsado, colapsadoPorDefecto(panelEl));
+  if (!colapsado && panelEl.id === "panel-rendimiento") dibujarGraficosRendimiento();
+}
+
+function colapsadoPorDefecto(panelEl) {
+  const enVistaConPlegado = VISTAS_CON_PLEGADO.some((v) => panelEl.closest(`#${v}`));
+  return enVistaConPlegado && !PANELES_ABIERTOS_DEFECTO.has(panelEl.id);
 }
 
 function initPanelesColapsables() {
+  for (const v of VISTAS_CON_PLEGADO) {
+    document.querySelectorAll(`#${v} .panel[id]`).forEach((panelEl) => {
+      const cab = panelEl.querySelector(":scope > .panel-header");
+      if (!cab || NO_PLEGABLES.has(panelEl.id) || cab.querySelector(".panel-toggle")) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "panel-toggle";
+      btn.dataset.panel = panelEl.id;
+      btn.setAttribute("aria-label", "Contraer/expandir panel");
+      cab.append(btn);
+    });
+  }
   document.querySelectorAll(".panel-toggle").forEach((btn) => {
     const panelEl = document.getElementById(btn.dataset.panel);
     if (!panelEl) return;
-    const key = `panel-colapsado:${btn.dataset.panel}`;
-    let colapsado = false;
-    try { colapsado = localStorage.getItem(key) === "1"; } catch { }
+    let colapsado = colapsadoPorDefecto(panelEl);
+    try {
+      const guardado = localStorage.getItem(CLAVE_PANEL + btn.dataset.panel);
+      if (guardado !== null) colapsado = guardado === "1";
+    } catch { }
     aplicarColapsoPanel(panelEl, colapsado);
     btn.addEventListener("click", () => {
-      const nuevo = !panelEl.classList.contains("panel-colapsado");
-      aplicarColapsoPanel(panelEl, nuevo);
-      try { localStorage.setItem(key, nuevo ? "1" : "0"); } catch { }
+      fijarColapsoPanel(panelEl, !panelEl.classList.contains("panel-colapsado"));
     });
   });
 }
 initPanelesColapsables();
+
+// "Restablecer vista" (2026-12-01): borra el estado guardado de los paneles y
+// secciones de la solapa actual y vuelve a sus defaults. Como solo se guardan
+// los desvios del defecto, restablecer = borrar esas claves y re-aplicar.
+function vistaActualEl() {
+  return document.getElementById(`vista-${vistaActual}`);
+}
+
+function actualizarBotonRestablecer() {
+  const v = vistaActualEl();
+  document.getElementById("menu-restablecer").hidden =
+    !v || !v.querySelector(".panel-toggle, details.macro-seccion");
+}
+
+function restablecerVista() {
+  const v = vistaActualEl();
+  if (!v) return;
+  v.querySelectorAll(".panel-toggle").forEach((btn) => {
+    const panelEl = document.getElementById(btn.dataset.panel);
+    if (!panelEl) return;
+    try { localStorage.removeItem(CLAVE_PANEL + panelEl.id); } catch { }
+    const plegar = colapsadoPorDefecto(panelEl);
+    const estaba = panelEl.classList.contains("panel-colapsado");
+    aplicarColapsoPanel(panelEl, plegar);
+    if (estaba && !plegar && panelEl.id === "panel-rendimiento") dibujarGraficosRendimiento();
+  });
+  v.querySelectorAll("details.macro-seccion").forEach((d) => {
+    try { localStorage.removeItem(CLAVE_SECCION_MACRO + d.dataset.seccion); } catch { }
+    d.open = MACRO_SECCIONES_ABIERTAS.has(d.dataset.seccion);  // el toggle ve el defecto y no guarda nada
+  });
+  window.scrollTo(0, 0);
+}
+
+document.getElementById("menu-restablecer").addEventListener("click", restablecerVista);
+actualizarBotonRestablecer();
+
+// ============================================================
+// .tabla-fija: notas con colspan (2026-12-01). Una celda de nota que abarca
+// varias columnas ("sin TIR calculable — ...") pasaba por debajo de la columna
+// fija al desplazar en horizontal y el texto quedaba tapado. Un sticky dentro
+// de esa celda no alcanza (no puede salir de ella y el texto la llena), asi que
+// la nota se muda a una fila propia de ancho completo debajo de la suya, con el
+// texto sticky justo a la derecha de la columna fija (--ancho-col-fija); en la
+// celda queda "ver nota ↓". Generico: cualquier .tabla-fija, al re-render del
+// tbody (MutationObserver). El ancho lo da un ResizeObserver sobre el
+// encabezado de la columna fija (las tablas se dibujan con su solapa oculta:
+// medir en el render daria 0).
+// ============================================================
+function envolverNotasTablaFija(wrap) {
+  const columnas = [...wrap.querySelectorAll("thead tr:first-child th")]
+    .reduce((s, th) => s + (parseInt(th.getAttribute("colspan"), 10) || 1), 0);
+  wrap.querySelectorAll("tbody > tr:not(.fila-nota-fija)").forEach((tr) => {
+    const notas = [...tr.querySelectorAll(":scope > td[colspan]:not(:first-child)")]
+      .filter((td) => !td.dataset.notaMovida && td.textContent.trim());
+    if (!notas.length) return;
+    const span = document.createElement("span");
+    span.className = "nota-fija";
+    const ticker = tr.cells[0]?.textContent.trim();
+    if (ticker) span.append(Object.assign(document.createElement("strong"), { textContent: `${ticker}: ` }));
+    notas.forEach((td, i) => {
+      if (i) span.append(" · ");
+      span.append(...td.childNodes);
+      td.dataset.notaMovida = "1";
+      td.innerHTML = `<span class="acc-tenue">ver nota ↓</span>`;
+    });
+    const filaNota = document.createElement("tr");
+    filaNota.className = "fila-nota-fija";
+    filaNota.hidden = tr.hidden;
+    const td = document.createElement("td");
+    td.colSpan = columnas;
+    td.append(span);
+    filaNota.append(td);
+    tr.after(filaNota);
+  });
+}
+
+document.querySelectorAll(".tabla-fija").forEach((wrap) => {
+  const tbody = wrap.querySelector("tbody");
+  if (tbody) new MutationObserver(() => envolverNotasTablaFija(wrap)).observe(tbody, { childList: true });
+  envolverNotasTablaFija(wrap);
+  const th = wrap.querySelector("thead th:first-child");
+  if (th) {
+    // Ancho de la columna fija y del area visible: la nota cabe siempre entre
+    // la columna fija y el borde derecho (si no, al final de la tabla el
+    // sticky la empujaba de vuelta por debajo de la columna).
+    const medir = () => {
+      if (!th.offsetWidth) return;
+      wrap.style.setProperty("--ancho-col-fija", `${th.offsetWidth}px`);
+      wrap.style.setProperty("--ancho-visible", `${wrap.clientWidth}px`);
+    };
+    const ro = new ResizeObserver(medir);
+    ro.observe(th);
+    ro.observe(wrap);
+  }
+});
 
 // ============================================================
 // Carga inicial
@@ -6415,13 +7300,238 @@ async function cargarConfigUi() {
   } catch { }
 }
 
+// ============================================================
+// Ingreso contra metas (2026-12-08, ticket del vault «Ingreso de la cartera
+// contra las metas de renta», Marco §A3b). Datos: /api/ingreso-cartera
+// (ingreso_metas.py). KPIs de cobrado y proyectado contra la meta vigente,
+// tabla de todas las metas con y sin alquileres, y grafico mensual por fuente:
+// 12 meses cobrados (USD de hoy) + el mes en curso + 11 proyectados (tenues:
+// sin verificar). Reusa la escala, las guias y las clases del grafico del flujo,
+// y los colores de cada fuente (colorForClave): cupon, dividendo, alquiler e
+// interes bancario como en el flujo; la caucion, --series-6.
+// ============================================================
+const METAS_SEGMENTOS = [
+  { clave: "cupon", label: "Cupones", fuentes: ["cupon"], color: 1 },
+  { clave: "dividendo", label: "Dividendos", fuentes: ["dividendo"], color: 5 },
+  { clave: "alquiler", label: "Alquileres netos", fuentes: ["alquiler"], color: 4 },
+  { clave: "interes", label: "Interés en USD", fuentes: ["interes_plazo_fijo", "interes_cuenta"], color: 3 },
+  { clave: "caucion", label: "Caución", fuentes: ["caucion"], color: 6 },
+];
+const SEMAFORO_METAS = {
+  verde: { icono: "✓", texto: "cumple" },
+  amarillo: { icono: "◐", texto: "75–100 %" },
+  rojo: { icono: "✕", texto: "menos de 75 %" },
+  gris: { icono: "·", texto: "sin dato" },
+};
+let ingresoMetas = null;
+
+function _colorSerie(n) {
+  return getComputedStyle(document.documentElement).getPropertyValue(`--series-${n}`).trim();
+}
+
+function _pctMeta(pct, sem) {
+  const s = SEMAFORO_METAS[sem] || SEMAFORO_METAS.gris;
+  return `<span class="metas-sem metas-sem-${sem}" title="${s.texto}">${s.icono} ${pct.toLocaleString("es-AR", { maximumFractionDigits: 1 })} %</span>`;
+}
+
+function _usdEnteros(v) {
+  return `USD ${Math.round(v).toLocaleString("es-AR")}`;
+}
+
+async function cargarIngresoMetas() {
+  const r = await fetch("/api/ingreso-cartera");
+  if (!r.ok) {
+    document.getElementById("metas-subtitulo").textContent = "No se pudo calcular el ingreso.";
+    return;
+  }
+  ingresoMetas = await r.json();
+  renderIngresoMetas();
+}
+
+function renderIngresoMetas() {
+  const d = ingresoMetas;
+  const vig = d.meta_vigente;
+  const cob = d.cobrado;
+  const pro = d.proyectado;
+  const u12 = cob.ultimos_12m;
+  const anio = cob.anio;
+  const vigCob = cob.contra_metas.find((m) => m.vigente);
+  const vigPro = pro.contra_metas.find((m) => m.vigente);
+  const mesCpi = cob.cpi.mes_cpi ? mesEtiqueta(cob.cpi.mes_cpi) : null;
+
+  document.getElementById("metas-subtitulo").textContent = vig
+    ? `Meta vigente: ${vig.nombre} (${_usdEnteros(vig.usd_mes)} por mes). Cobrado en USD de hoy${mesCpi ? ` (CPI de EE.UU. a ${mesCpi})` : ""}; proyectado sin verificar.`
+    : "Sin metas configuradas (metas_renta en la configuración).";
+
+  const semClase = (m) => (m ? ` metas-kpi-${m.semaforo}` : "");
+  const subMeta = (m, extra) => (m ? `${_pctMeta(m.pct, m.semaforo)} de ${vig.nombre}${extra}` : extra.replace(/^ · /, ""));
+  const tarjeta = (label, valor, sub, titulo, clase = "") => `
+    <div class="acc-kpi flujo-kpi${clase}" title="${escapeAttr(titulo)}">
+      <p class="acc-kpi-label">${label}</p>
+      <p class="acc-kpi-valor">${valor}</p>
+      <p class="acc-kpi-sub">${sub}</p>
+    </div>`;
+  document.getElementById("metas-kpis").innerHTML =
+    tarjeta("Cobrado · últimos 12 m", `${_usdEnteros(cob.promedio_mensual_real_usd)} / mes`,
+      subMeta(vigCob, ""),
+      `Promedio mensual de lo cobrado del ${fechaCorta(u12.desde)} al ${fechaCorta(u12.hasta)}: USD ${u12.total_real_usd.toLocaleString("es-AR")} de hoy `
+      + `(${u12.total_nominal_usd.toLocaleString("es-AR")} nominales). Cupones sin amortizaciones, dividendos, interés en USD, caución y alquileres netos.`,
+      semClase(vigCob))
+    + tarjeta("Proyectado · próximos 12 m", `${_usdEnteros(pro.promedio_mensual_usd)} / mes`,
+      subMeta(vigPro, " · sin verificar"),
+      `Del ${fechaCorta(pro.desde)} al ${fechaCorta(pro.hasta)}: cupones del cronograma, alquileres de contrato (brutos), dividendos de los últimos 12 meses `
+      + `e interés del plazo fijo en USD a la tasa vigente. Sale del flujo teórico, no de movimientos reales.`,
+      semClase(vigPro))
+    + tarjeta(`Cobrado en ${anio.anio}`, _usdEnteros(anio.total_real_usd),
+      `${_usdEnteros(anio.total_nominal_usd)} nominales`,
+      `Del ${fechaCorta(anio.desde)} al ${fechaCorta(anio.hasta)}, en USD de hoy.`)
+    + tarjeta("Interés en pesos · 12 m", _usdEnteros(u12.interes_pesos_usd), "aparte: no cuenta para las metas",
+      "Interés de plazo fijo y cuentas en pesos, al MEP de su fecha. Parte es compensación por la devaluación, no ingreso en dólares.");
+
+  document.getElementById("metas-tabla-body").innerHTML = d.metas.map((m, i) => {
+    const c = cob.contra_metas[i];
+    const p = pro.contra_metas[i];
+    return `
+      <tr class="${c.vigente ? "metas-vigente" : ""}">
+        <td>${escapeAttr(m.nombre)}${c.vigente ? ` <span class="metas-tag">vigente</span>` : ""}</td>
+        <td>${Math.round(m.usd_mes).toLocaleString("es-AR")}</td>
+        <td>${_pctMeta(c.pct, c.semaforo)}</td>
+        <td>${_pctMeta(c.pct_sin_alquileres, c.semaforo_sin_alquileres)}</td>
+        <td>${_pctMeta(p.pct, p.semaforo)}</td>
+        <td>${_pctMeta(p.pct_sin_alquileres, p.semaforo_sin_alquileres)}</td>
+      </tr>`;
+  }).join("");
+
+  renderMetasChart();
+
+  document.getElementById("metas-leyenda").innerHTML = METAS_SEGMENTOS.map((s) =>
+    `<span><span class="swatch" style="background:${_colorSerie(s.color)}"></span>${s.label}</span>`).join("")
+    + `<span><span class="swatch metas-swatch-proy"></span>Proyectado (sin verificar)</span>`
+    + (vig ? `<span><span class="swatch-objetivo"></span>${escapeAttr(vig.nombre)}</span>` : "");
+
+  const avisos = d.avisos.map((a) => `<br>⚠ ${escapeAttr(a)}`).join("");
+  document.getElementById("metas-nota").innerHTML =
+    `% de cada meta = ingreso mensual promedio / meta. Semáforo: ✓ ≥ 100 %, ◐ 75–100 %, ✕ menos de 75 %. `
+    + `Las amortizaciones no son ingreso (USD ${Math.round(u12.excluido_usd.amortizacion || 0).toLocaleString("es-AR")} en 12 m). `
+    + `El interés en pesos va aparte. Cobrado: cada cobro al dólar de su fecha y llevado a dólares de hoy con el CPI de EE.UU.; `
+    + `el proyectado no se deflacta.${avisos}`;
+}
+
+function renderMetasChart() {
+  const cont = document.getElementById("metas-chart");
+  const d = ingresoMetas;
+  const mesActual = d.hoy.slice(0, 7);
+  const cobrado = Object.fromEntries(d.cobrado.por_mes.map((f) => [f.mes, f]));
+  const proyectado = Object.fromEntries(d.proyectado.por_mes.map((f) => [f.mes, f]));
+  const meses = Array.from({ length: 24 }, (_, i) => sumarMesesClave(mesActual, i - 12));
+
+  // Por mes y segmento: lo cobrado (real) y lo proyectado. El mes en curso suma los dos.
+  const filas = meses.map((mes) => {
+    const c = cobrado[mes];
+    const p = mes >= mesActual ? proyectado[mes] : null;
+    const segs = METAS_SEGMENTOS.map((s) => {
+      const vc = c ? s.fuentes.reduce((t, f) => t + (c.por_fuente[f] || 0), 0) * c.factor_cpi : 0;
+      const vp = p ? s.fuentes.reduce((t, f) => t + (p.por_fuente[f] || 0), 0) : 0;
+      return { ...s, cobrado: vc, proyectado: vp };
+    });
+    const total = segs.reduce((t, s) => t + s.cobrado + s.proyectado, 0);
+    // Un alquiler neto negativo (gastos > alquiler del mes) no se apila: la barra
+    // mide lo positivo y el total escrito es el real.
+    const alto = segs.reduce((t, s) => t + Math.max(s.cobrado, 0) + Math.max(s.proyectado, 0), 0);
+    return { mes, segs, total, alto, proyectadoMes: !!p, cobradoMes: !!c };
+  });
+
+  const meta = d.meta_vigente ? d.meta_vigente.usd_mes : null;
+  const { tope, marcas } = escalaFlujo(Math.max(...filas.map((f) => f.alto), meta || 0));
+  const pct = (v) => (v / tope) * 100;
+  const guias = [0, ...marcas].map((v) => `
+      <div class="flujo-guia" style="bottom:${pct(v)}%"><span>${fmtUsdCompacto(v)}</span></div>`).join("");
+  const lineaMeta = meta ? `
+      <div class="flujo-objetivo-linea izq" style="bottom:${pct(meta)}%">
+        <span>${escapeAttr(d.meta_vigente.nombre)} USD ${fmtUsdCompacto(meta)}</span>
+      </div>` : "";
+
+  const columnas = filas.map((f, i) => {
+    const [anio, mesNum] = f.mes.split("-");
+    const esHoy = f.mes === mesActual;
+    const segmentos = f.alto > 0 ? f.segs.flatMap((s) => [
+      s.cobrado > 0 ? `<div class="flujo-seg" style="height:${(s.cobrado / f.alto) * 100}%;background:${_colorSerie(s.color)}"></div>` : "",
+      s.proyectado > 0 ? `<div class="flujo-seg estimado" style="height:${(s.proyectado / f.alto) * 100}%;background:${_colorSerie(s.color)}"></div>` : "",
+    ]).join("") : "";
+    const detalle = f.segs.filter((s) => s.cobrado || s.proyectado).map((s) => {
+      const partes = [];
+      if (s.cobrado) partes.push(`${fmtUSD(s.cobrado)} cobrado`);
+      if (s.proyectado) partes.push(`${fmtUSD(s.proyectado)} proyectado`);
+      return `${s.label}: ${partes.join(" + ")}`;
+    }).join(" · ");
+    const titulo = `${mesEtiqueta(f.mes)}: ${fmtUSD(f.total)}${meta ? ` (meta ${fmtUSD(meta)})` : ""}${detalle ? ` — ${detalle}` : ""}`;
+    const clases = [esHoy ? "hoy" : "", meta && f.total >= meta ? "cumple-objetivo" : ""].filter(Boolean).join(" ");
+    // Etiqueta: cada 3 meses, el mes en curso y la primera columna (24 columnas no entran todas a 390 px).
+    const conEtiqueta = esHoy || i === 0 || i % 3 === 0;
+    const linea2 = esHoy ? "hoy" : (conEtiqueta && (i === 0 || mesNum === "01")) ? `'${anio.slice(2)}` : "";
+    return {
+      barra: `
+        <div class="flujo-columna ${clases}" title="${escapeAttr(titulo)}">
+          <div class="flujo-barra" style="height:${pct(f.alto)}%">${segmentos}</div>
+        </div>`,
+      etiqueta: `
+        <div class="flujo-etiqueta${esHoy ? " hoy" : ""}">
+          <span>${conEtiqueta ? MESES_CORTOS[Number(mesNum) - 1] : ""}</span><span class="flujo-etiqueta-2">${linea2}</span>
+        </div>`,
+    };
+  });
+
+  cont.innerHTML = `
+    <div class="flujo-eje-unidad">USD / mes</div>
+    <div class="flujo-plot">
+      ${guias}
+      <div class="flujo-columnas">${columnas.map((c) => c.barra).join("")}</div>
+      ${lineaMeta}
+    </div>
+    <div class="flujo-etiquetas">${columnas.map((c) => c.etiqueta).join("")}</div>`;
+}
+
+async function cargarAvisosPrecios() {
+  const el = document.getElementById("avisos-precios");
+  const r = await fetch("/api/avisos-precios");
+  if (!r.ok || !el) return;
+  const avisos = await r.json();
+  if (!avisos.length) { el.hidden = true; return; }
+  el.innerHTML = avisos.map((a) =>
+    `<span title="${escapeAttr(a.detalle)}">⚠ ${escapeAttr(a.ticker.replace("USD_", ""))} del ${fechaCorta(a.fecha)}: captura dudosa, más de 2 % contra AL30/AL30D (detalle al pasar el mouse)</span>`,
+  ).join(" · ");
+  el.hidden = false;
+}
+
+// v2.71: espacio libre del volumen de los backups (V:) por debajo de 1 GB.
+async function cargarAvisoEspacio() {
+  const el = document.getElementById("aviso-espacio");
+  const r = await fetch("/api/espacio-backups");
+  if (!r.ok || !el) return;
+  const e = await r.json();
+  el.hidden = !e.bajo;
+  if (e.bajo) {
+    el.textContent = `⚠ Quedan ${e.libre_gb.toLocaleString("es-AR")} GB libres en el volumen de la base y los backups ` +
+      `(menos de ${e.umbral_gb.toLocaleString("es-AR")} GB): ${e.backups} backups, ${Math.round(e.backups_mb).toLocaleString("es-AR")} MB`;
+  }
+}
+
 async function cargar() {
   await cargarConfigUi();
+  cargarAvisoEspacio().catch((err) => console.error("espacio-backups:", err));
+  cargarIngresoMetas().catch((err) => console.error("ingreso-cartera:", err));
   // Comisiones por broker: sin await y aislado (si falla, el resto del Dashboard sigue); despues de la
   // configuracion para tener las abreviaturas de los brokers.
   cargarComisiones().catch((err) => {
     console.error("comisiones-brokers:", err);
     pintarMetrica("comisiones-total", "—", "no se pudo cargar");
+  });
+  // Capturas del MEP dudosas (v2.70, control contra AL30/AL30D): aviso en el encabezado, aislado.
+  cargarAvisosPrecios().catch((err) => console.error("avisos-precios:", err));
+  // Liquidez en dolares (v2.67): mismo criterio, aislada.
+  cargarLiquidez().catch((err) => {
+    console.error("liquidez-usd:", err);
+    pintarMetrica("liquidez-total", "—", "no se pudo cargar");
   });
   // Linea de tiempo (v2.62): aislada, un error aca no corta el resto del Dashboard.
   try {
@@ -6479,18 +7589,20 @@ async function cargar() {
 
   renderComposicion();
 
-  document.getElementById("flujo-toggle").textContent =
-    flujoCobros.meses.length > MESES_VISIBLES_DEFAULT ? "Ver todo" : "";
+  renderFlujoKpis();
   renderFlujoLeyenda();
   renderFlujoChart();
   renderEventosTabla();
   if (flujoCobros.aviso) {
-    document.getElementById("flujo-nota").textContent = `⚠ ${flujoCobros.aviso}`;
+    const nota = document.getElementById("flujo-nota");
+    nota.textContent = `⚠ ${flujoCobros.aviso}`;
+    nota.classList.remove("hidden");
   }
 
   renderRendimientoPanel(rendimientoSerie);
   renderEfectivoPorContenedor(efectivoPorContenedor);
   rotacionBonosData = rotacionBonos;
+  armarResumenTenencias("bonos", rotacionBonosData, "valorizacion_usd");
   renderRotacionChips();
   renderRotacionBonos();
   wireRotacionBonos();
@@ -6506,6 +7618,8 @@ async function cargar() {
   } catch (err) {
     document.getElementById("tenencias-body").innerHTML =
       `<tr><td colspan="9" class="eventos-vacio">No se pudieron cargar las tenencias: ${escapeAttr(err.message)}</td></tr>`;
+    resumenTenencias.acciones.error = `No se pudieron cargar las tenencias: ${err.message}`;
+    renderResumenTenencias("acciones");
   }
 
   mercadoBonosData = await bonosMercadoResp.json();
@@ -6558,6 +7672,12 @@ async function cargar() {
     if (catResp.ok) cargarCatalogoUmbrales(await catResp.json());
   } catch (err) {
     console.error("indicadores-catalogo:", err);
+  }
+  try {
+    const carResp = await fetch("/api/indicadores-cartera");
+    if (carResp.ok) cargarCatalogoCartera(await carResp.json());
+  } catch (err) {
+    console.error("indicadores-cartera:", err);
   }
 
   await bitacoraTesisCartera.cargar();
@@ -6673,6 +7793,140 @@ function renderComisiones() {
     nota.textContent = "* Arancel + IVA + derechos de mercado de cada compra y venta, en USD al MEP del día.";
   }
 }
+
+// ============================================================
+// Liquidez en dolares sin riesgo de precio (v2.67, 2026-11-23): tarjeta en
+// «Herramientas de diagnóstico» con la mejor tasa neta de cada tipo + tabla
+// por tipo (caución por broker, money market, plazo fijo) + carga manual de
+// la tasa de plazo fijo de un banco. Datos de /api/liquidez-usd.
+// ============================================================
+const liquidez = { datos: null, vista: "caucion" };
+const NOMBRE_TIPO_LIQUIDEZ = { caucion: "Caución", money_market: "Money market", plazo_fijo: "Plazo fijo" };
+const tnaLiq = (v) => (v === null || v === undefined ? "sin dato"
+  : `${v.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} %`);
+const diasLiq = (d) => (d === null || d === undefined ? "—" : d === 0 ? "en el día" : `${d} d`);
+const claseNeta = (v) => (v === null || v === undefined ? "" : v < 0 ? ' class="negativo"' : "");
+const avisosLiq = (a) => (a.avisos.length ? `<br><small>${a.avisos.map(escapeAttr).join(" · ")}</small>` : "");
+
+async function cargarLiquidez() {
+  const resp = await fetch("/api/liquidez-usd");
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  liquidez.datos = await resp.json();
+  renderTarjetaLiquidez();
+  renderLiquidez();
+}
+
+function renderTarjetaLiquidez() {
+  const m = liquidez.datos.mejor;
+  const partes = Object.entries(NOMBRE_TIPO_LIQUIDEZ).map(([t, nombre]) => {
+    const a = m[t];
+    if (!a) return `${nombre}: sin dato`;
+    const quien = t === "caucion" ? `${LABELS[a.entidad] || a.entidad} ${a.plazo_dias} d` : (t === "plazo_fijo" ? a.entidad : a.instrumento.split(" - ")[0]);
+    return `${nombre}: <span${claseNeta(a.tna_neta)}>${tnaLiq(a.tna_neta)}</span> <small>(${escapeAttr(quien)})</small>`;
+  });
+  const netas = Object.values(m).filter(Boolean).map((a) => a.tna_neta);
+  const valor = netas.length ? `hasta ${tnaLiq(Math.max(...netas))}` : "sin dato";
+  pintarMetrica("liquidez-total", valor, partes.join("<br>"), null, "Mejor TNA neta de cada tipo, sin riesgo de precio");
+}
+
+function renderLiquidez() {
+  const d = liquidez.datos;
+  if (!d) return;
+  const cont = document.getElementById("liquidez-contenido");
+  const nota = document.getElementById("liquidez-nota");
+  const alts = d.alternativas.filter((a) => a.tipo === liquidez.vista);
+  if (liquidez.vista === "caucion") {
+    cont.innerHTML = `<div style="overflow-x:auto"><table class="eventos-tabla"><thead><tr>
+      <th>Broker</th><th>Plazo</th><th>TNA mercado</th><th>Costo</th><th>TNA neta</th><th>Dato del</th>
+      </tr></thead><tbody>${alts.map((a) => `<tr>
+        <td>${nombreBrokerComision(a.entidad)}${a.detalle.arancel_confirmado ? "" : " <small>(arancel a confirmar)</small>"}</td>
+        <td>${a.plazo_dias} d</td><td>${tnaLiq(a.tna_bruta)}</td>
+        <td title="arancel ${tnaLiq(a.detalle.arancel_tna)}${a.detalle.arancel_iva ? " + IVA" : ""} + derecho BYMA ${tnaLiq(a.detalle.derecho_mercado_tna)}${a.detalle.derecho_mercado_iva ? " + IVA" : ""}">${tnaLiq(a.costo_tna)}</td>
+        <td${claseNeta(a.tna_neta)}>${tnaLiq(a.tna_neta)}${avisosLiq({ avisos: a.avisos.filter((x) => !x.startsWith("arancel a confirmar")) })}</td>
+        <td>${a.fecha_dato || (a.motivo_sin_dato ? `<small>${escapeAttr(a.motivo_sin_dato)}</small>` : "—")}</td></tr>`).join("")}
+      </tbody></table></div>`;
+    nota.textContent = "* TNA de mercado = último operado en Rava (un día sin operaciones no tiene dato). Costo = arancel del broker + derecho de mercado de BYMA, con IVA, como TNA (el derecho se cobra en pesos). «Arancel a confirmar» = tarifa publicada sin un boleto de caución en dólares que la confirme. Sin riesgo de precio; se cobra al vencimiento.";
+  } else if (liquidez.vista === "money_market") {
+    cont.innerHTML = `<div style="overflow-x:auto"><table class="eventos-tabla"><thead><tr>
+      <th>Fondo</th><th>TNA neta</th><th>1 d</th><th>7 d</th><th>30 d</th><th>Mes (PPI)</th><th>Honorarios</th><th>Rescate</th><th>Patrimonio</th><th>Dónde</th>
+      </tr></thead><tbody>${alts.map((a) => {
+        const x = a.detalle;
+        return `<tr>
+        <td title="${escapeAttr(x.invierte_en || "en qué invierte: sin dato")}">${escapeAttr(a.instrumento)}<br><small>${escapeAttr(a.entidad)}</small></td>
+        <td${claseNeta(a.tna_neta)}>${tnaLiq(a.tna_neta)}${x.ventana ? ` <small>(${x.ventana})</small>` : ""}${avisosLiq(a)}</td>
+        <td>${tnaLiq(x.tna_1d)}</td><td>${tnaLiq(x.tna_7d)}</td><td>${tnaLiq(x.tna_30d)}</td>
+        <td title="rendimiento del último mes publicado por PPI, sin anualizar${x.rend_mes_ppi_fecha ? ` (consulta del ${x.rend_mes_ppi_fecha})` : ""}">${x.rend_mes_ppi_pct === null ? "sin dato" : `${x.rend_mes_ppi_pct.toLocaleString("es-AR", { maximumFractionDigits: 3 })} %`}</td>
+        <td title="${escapeAttr(x.honorarios_nota)}">${tnaLiq(x.honorarios_anuales_pct)}</td>
+        <td>${diasLiq(a.plazo_salida_dias)}</td>
+        <td>${x.patrimonio_usd === null ? "sin dato" : fmtUSD(x.patrimonio_usd)}</td>
+        <td><small>${escapeAttr(x.disponible_en || "sin dato")}</small></td></tr>`;
+      }).join("")}
+      </tbody></table></div>`;
+    nota.textContent = "* TNA simple desde la cuotaparte (argentinadatos), ya neta de honorarios: 30 días si hay historia, si no 7, si no 1 (ruidoso: la cuotaparte tiene 3 decimales). La historia se guarda desde el 23-11-2026: 7 días desde el ~2-12 y 30 días desde el ~23-12. Sin riesgo de precio (invierten en caución, plazo fijo y cuentas remuneradas).";
+  } else {
+    cont.innerHTML = `<div style="overflow-x:auto"><table class="eventos-tabla"><thead><tr>
+      <th>Banco</th><th>Instrumento</th><th>TNA</th><th>Plazo de salida</th><th>Dato del</th><th>Fuente</th>
+      </tr></thead><tbody>${alts.map((a) => `<tr>
+        <td>${escapeAttr(a.entidad)}</td><td>${escapeAttr(a.instrumento)}</td>
+        <td>${tnaLiq(a.tna_neta)}${avisosLiq(a)}</td><td>${diasLiq(a.plazo_salida_dias)}</td>
+        <td>${a.fecha_dato || "—"}</td><td><small>${escapeAttr(a.fuente)}</small></td></tr>`).join("")}
+      </tbody></table></div>`;
+    nota.textContent = "* La tasa de cada banco se carga a mano (semanal) con «+ Tasa de plazo fijo». El promedio del BCRA es de todo el sistema: sirve de referencia, no se puede constituir a esa tasa. Sin riesgo de precio; sale al vencimiento.";
+  }
+  const bancos = [...new Set(d.alternativas.filter((a) => a.tipo === "plazo_fijo" && a.fuente.startsWith("carga manual")).map((a) => a.entidad))];
+  // Sugerencias: los bancos que ya tienen alguna tasa cargada (ninguno fijo en el codigo).
+  document.getElementById("liquidez-pf-bancos").innerHTML = bancos
+    .map((b) => `<option value="${escapeAttr(b)}"></option>`).join("");
+}
+
+document.getElementById("liquidez-vista").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-vista]");
+  if (!btn || btn.classList.contains("activo")) return;
+  liquidez.vista = btn.dataset.vista;
+  document.querySelectorAll("#liquidez-vista button").forEach((b) => b.classList.toggle("activo", b === btn));
+  renderLiquidez();
+});
+document.getElementById("liquidez-pf-btn").addEventListener("click", () => {
+  const form = document.getElementById("liquidez-pf-form");
+  form.hidden = !form.hidden;
+  if (!form.hidden && !document.getElementById("liquidez-pf-fecha").value) {
+    const h = new Date();
+    document.getElementById("liquidez-pf-fecha").value = `${h.getFullYear()}-${String(h.getMonth() + 1).padStart(2, "0")}-${String(h.getDate()).padStart(2, "0")}`;
+  }
+});
+document.getElementById("liquidez-pf-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const err = document.getElementById("liquidez-pf-error");
+  const btn = document.getElementById("liquidez-pf-guardar");
+  err.hidden = true;
+  btn.disabled = true;
+  try {
+    const cuerpo = {
+      banco: document.getElementById("liquidez-pf-banco").value,
+      tna: Number(document.getElementById("liquidez-pf-tna").value),
+      plazo_dias: Number(document.getElementById("liquidez-pf-plazo").value),
+      fecha: document.getElementById("liquidez-pf-fecha").value,
+    };
+    const r = await fetch("/api/liquidez-usd/plazo-fijo-manual", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(cuerpo),
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      const detalle = Array.isArray(d.detail) ? d.detail.map((x) => x.msg).join("; ") : d.detail;
+      throw new Error(detalle || `HTTP ${r.status}`);
+    }
+    document.getElementById("liquidez-pf-form").hidden = true;
+    document.getElementById("liquidez-pf-tna").value = "";
+    liquidez.vista = "plazo_fijo";
+    document.querySelectorAll("#liquidez-vista button").forEach((b) => b.classList.toggle("activo", b.dataset.vista === "plazo_fijo"));
+    await cargarLiquidez();
+  } catch (ex) {
+    err.textContent = `No se pudo guardar: ${ex.message}`;
+    err.hidden = false;
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 document.getElementById("comisiones-vista").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-vista]");

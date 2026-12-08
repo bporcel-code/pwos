@@ -47,14 +47,16 @@ import indicadores_macro as im
 
 ORIGENES = ("macro", "benchmarks", "economia_real", "zpindex", "puesta_al_dia", "backfill", "manual",
             "inmobiliario",   # v2.60: cargar_inmobiliario_cierre.py (Escribanos CABA, UCEMA M2 Real)
-            "clases_activo")  # v2.61: cargar_series_clases_activo.py (insumos de series por clase de activo)
+            "clases_activo",  # v2.61: cargar_series_clases_activo.py (insumos de series por clase de activo)
+            "flujos_dolares")  # v2.70: cargar_flujos_dolares.py (balance cambiario BCRA + ICA INDEC)
 # Cada cuanto deberia intentar cada camino (para `sin_intentos`). puesta_al_dia
 # solo corre cuando falta algo, backfill y manual son a mano: no tienen cadencia.
 CADENCIA = {"macro": "diaria", "benchmarks": "diaria", "economia_real": 35, "zpindex": 35, "inmobiliario": 35,
-            "clases_activo": 35}
+            "clases_activo": 35, "flujos_dolares": 8}   # v2.70: job semanal de los lunes
 # Cargas manuales: estado `manual` con la fecha de la ultima carga (nunca
-# sin_intentos). Hoy ninguna: deuda_externa_pct paso al camino macro el 2026-11-06.
-CARGA_MANUAL: set[str] = set()
+# sin_intentos). deuda_externa_pct paso al camino macro el 2026-11-06. v2.72: compras de oro
+# de los bancos centrales (Excel de Gold Demand Trends del Consejo Mundial del Oro, sin API).
+CARGA_MANUAL: set[str] = {"oro_compras_bc_t"}
 # Derivados: su estado sale del componente que lo explica (el peor). La brecha
 # solo depende de `precios`, que no pasa por estos cargadores.
 DEPENDENCIAS = {"merval_usd_ccl": ("merval",), "msci_merval_usd_ccl": ("msci_merval",),
@@ -72,7 +74,24 @@ DEPENDENCIAS = {"merval_usd_ccl": ("merval",), "msci_merval_usd_ccl": ("msci_mer
                 "zpindex_caba_rentabilidad_pct": ("zpindex_caba_alquiler_ars_mes", "zpindex_caba_venta_usd_m2"),
                 # v2.60: el MEP sale de `precios` (sin registro).
                 "escribanos_caba_monto_medio_usd": ("escribanos_caba_monto_medio_usd_oficial",
-                                                    "escribanos_caba_dolar_oficial")}
+                                                    "escribanos_caba_dolar_oficial"),
+                # v2.69 (brechas cambiarias): MEP y A3500 salen de `precios` (sin registro, como la CCL/MEP).
+                "usd_oficial_mayorista": (),
+                "brecha_minorista_mep_pct": ("usd_oficial_minorista",),
+                "brecha_mayorista_mep_pct": (),
+                # v2.70 (flujos de dolares): los derivados dependen de sus series guardadas.
+                "cc_cambiaria_prom3m_musd": ("cc_cambiaria_musd",),
+                "personas_compras_netas_prom3m_musd": ("personas_compras_netas_musd",),
+                "balanza_energetica_musd": ("ica_exp_cye_musd", "ica_imp_cyl_musd"),
+                "balanza_energetica_12m_musd": ("ica_exp_cye_musd", "ica_imp_cyl_musd"),
+                "saldo_comercial_musd": ("ica_exportaciones_musd", "ica_importaciones_musd"),
+                "saldo_comercial_12m_musd": ("ica_exportaciones_musd", "ica_importaciones_musd"),
+                # v2.71: tasa real ex ante en pesos (TAMAR TEA del refresco macro + REM de benchmarks).
+                "tasa_real_ex_ante_ars": ("tamar_tea", "rem_inflacion_12m"),
+                # v2.72: Fed y diferencial de tasas (todo del refresco macro).
+                "descuento_fed_2y": ("ust_2y", "effr"),
+                "diferencial_tasas_dxy": ("fed_tasa_politica", "tasa_bce", "tasa_boj", "tasa_boe", "tasa_boc",
+                                          "tasa_riksbank", "tasa_snb")}
 PRECEDENCIA = ("error_descarga", "sin_intentos", "sin_dato_nuevo", "al_dia")
 # Rezago de publicacion cuando todavia no hay cargas incrementales para medirlo
 # (dias corridos desde el fin del periodo hasta que entra el dato).
@@ -113,6 +132,10 @@ FRED_CALENDARIO = {
     "ganancias_pbi": "CP",
     "buffett": "NCBEILQ027S",
     "deficit_federal_pbi": "FYFSGDA188S",
+    # v2.72
+    "core_pce_ia": "PCEPILFE",
+    "fed_dot_fin_anio": "FEDTARMD",
+    "fed_dot_largo_plazo": "FEDTARMDLR",
 }
 
 # Publicaciones de FRED que traen el periodo nuevo recien en una edicion
@@ -541,6 +564,11 @@ def indicadores_del_camino(con, origen: str, tanda: int | None = None) -> list[s
                                           m.CLAVES)]
     if origen == "clases_activo":
         import cargar_series_clases_activo as m
+        marcas = ", ".join("?" * len(m.CLAVES))
+        return [r[0] for r in con.execute(f"SELECT id FROM indicadores_catalogo WHERE id IN ({marcas}) ORDER BY id;",
+                                          m.CLAVES)]
+    if origen == "flujos_dolares":
+        import cargar_flujos_dolares as m
         marcas = ", ".join("?" * len(m.CLAVES))
         return [r[0] for r in con.execute(f"SELECT id FROM indicadores_catalogo WHERE id IN ({marcas}) ORDER BY id;",
                                           m.CLAVES)]

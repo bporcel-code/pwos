@@ -35,7 +35,7 @@ import statistics
 from bisect import bisect_right
 from datetime import date, datetime, timedelta
 
-from brecha_cambiaria import brecha_ccl_mep_historico
+from brecha_cambiaria import brecha_ccl_mep_historico, brecha_oficial_mep_historico, serie_mayorista
 import configuracion
 
 TIPOS_DELTA = ("pp", "pct")
@@ -303,6 +303,108 @@ def _serie_brecha(con, desde=None, hasta=None) -> list[tuple[str, float]]:
     return [(r["fecha"], r["brecha_pct"]) for r in brecha_ccl_mep_historico(con, desde, hasta)]
 
 
+def _serie_brecha_oficial(oficial: str):
+    """v2.69: MEP / oficial (minorista o mayorista) - 1, mismo MEP que la brecha CCL/MEP."""
+    def serie(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+        return [(r["fecha"], r["brecha_pct"]) for r in brecha_oficial_mep_historico(con, oficial, desde, hasta)]
+    return serie
+
+
+def _mes_idx(fecha: str) -> int:
+    return int(fecha[:4]) * 12 + int(fecha[5:7])
+
+
+def _serie_ventana(clave: str, n: int, promedio: bool):
+    """v2.70: suma (o promedio) de `n` meses CONSECUTIVOS de una serie mensual; un mes sin
+    los n valores no tiene punto (nada interpolado). La ventana se arma con toda la historia."""
+    def serie(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+        base = leer_serie(con, clave, None, hasta)
+        por_mes = {_mes_idx(f): v for f, v in base}
+        out = []
+        for f, _ in base:
+            k = _mes_idx(f)
+            vals = [por_mes.get(k - i) for i in range(n)]
+            if all(v is not None for v in vals) and (not desde or f >= desde):
+                total = sum(vals)
+                out.append((f, total / n if promedio else total))
+        return out
+    return serie
+
+
+def _serie_diferencia(a: str, b: str):
+    """v2.70: a - b en los meses que tienen las dos."""
+    def serie(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+        sb = dict(leer_serie(con, b, desde, hasta))
+        return [(f, v - sb[f]) for f, v in leer_serie(con, a, desde, hasta) if f in sb]
+    return serie
+
+
+def tasa_real_mensual_ars(tea_diaria, rem_12m) -> list[tuple[str, float]]:
+    """v2.71: tasa real ex ante en pesos, mensual (% por mes). Por mes con REM:
+    (1 + TEA promedio de la TAMAR en ese mes)^(1/12) / (1 + REM inflacion 12m)^(1/12) - 1.
+    Un mes sin TAMAR o sin REM no tiene punto (nada interpolado). Fecha = 1ro del mes."""
+    por_mes: dict[str, list[float]] = {}
+    for f, v in tea_diaria:
+        if v is not None:
+            por_mes.setdefault(str(f)[:7], []).append(v)
+    out = []
+    for f, rem in rem_12m:
+        mes = str(f)[:7]
+        if rem is None or mes not in por_mes:
+            continue
+        tea = sum(por_mes[mes]) / len(por_mes[mes])
+        out.append((f"{mes}-01", ((1 + tea / 100) ** (1 / 12) / (1 + rem / 100) ** (1 / 12) - 1) * 100))
+    return sorted(out)
+
+
+def _serie_tasa_real_ars(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+    # El mes de `desde` entero: el promedio de la TAMAR no puede arrancar a mitad de mes.
+    desde_mes = f"{desde[:7]}-01" if desde else None
+    return tasa_real_mensual_ars(leer_serie(con, "tamar_tea", desde_mes, hasta),
+                                 leer_serie(con, "rem_inflacion_12m", desde_mes, hasta))
+
+
+# v2.72: pesos fijos del DXY (ICE) para el diferencial de tasas de politica.
+PESOS_DXY = {"tasa_bce": 0.576, "tasa_boj": 0.136, "tasa_boe": 0.119, "tasa_boc": 0.091,
+             "tasa_riksbank": 0.042, "tasa_snb": 0.036}
+
+
+def diferencial_tasas(fed, componentes: dict[str, list]) -> list[tuple[str, float]]:
+    """Fed (punto medio) - promedio ponderado con los pesos del DXY, solo en las
+    fechas que tienen las 7 tasas (nada interpolado)."""
+    por = {k: dict(v) for k, v in componentes.items()}
+    out = []
+    for f, v in fed:
+        if all(f in por.get(k, {}) for k in PESOS_DXY):
+            out.append((f, v - sum(w * por[k][f] for k, w in PESOS_DXY.items())))
+    return out
+
+
+def _serie_diferencial(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+    return diferencial_tasas(leer_serie(con, "fed_tasa_politica", desde, hasta),
+                             {k: leer_serie(con, k, desde, hasta) for k in PESOS_DXY})
+
+
+def regimen_descuento(valor: float | None) -> str | None:
+    """Lo que descuenta el mercado (UST 2a - EFFR), regimen propuesto en el ticket
+    (texto, sin color): > 0,75 subas; 0,25-0,75 neutral; < 0 bajas. El tramo
+    0-0,25 el ticket no lo nombra: «entre neutral y bajas»."""
+    if valor is None:
+        return None
+    if valor > 0.75:
+        return "descuenta subas"
+    if valor >= 0.25:
+        return "neutral"
+    if valor >= 0:
+        return "entre neutral y bajas"
+    return "descuenta bajas"
+
+
+def _serie_mayorista(con, desde=None, hasta=None) -> list[tuple[str, float]]:
+    """v2.69: el A3500 que ya esta en `precios` (USD_A3500, BCRA variable 5), sin duplicarlo."""
+    return list(serie_mayorista(con, desde, hasta).items())
+
+
 def _serie_prima_riesgo(con, desde=None, hasta=None) -> list[tuple[str, float]]:
     """Prima de riesgo de acciones (Tanda 3, #31) = rendimiento de las
     ganancias esperadas (100 / P/E forward) - tasa real 10 anios (TIPS), en
@@ -547,7 +649,23 @@ DERIVADOS = {"ccl_mep_brecha_pct": _serie_brecha, "prima_riesgo_acciones": _seri
              "zpindex_cordoba_rentabilidad_pct": _serie_rentabilidad_zpindex("cordoba"),
              "zpindex_caba_rentabilidad_pct": _serie_rentabilidad_zpindex("caba"),
              # v2.60: Escribanos CABA en USD con el MEP
-             "escribanos_caba_monto_medio_usd": _serie_escribanos_usd_mep}
+             "escribanos_caba_monto_medio_usd": _serie_escribanos_usd_mep,
+             # v2.69: brechas cambiarias contra el oficial (mismo MEP que la CCL/MEP)
+             "usd_oficial_mayorista": _serie_mayorista,
+             "brecha_minorista_mep_pct": _serie_brecha_oficial("minorista"),
+             "brecha_mayorista_mep_pct": _serie_brecha_oficial("mayorista"),
+             # v2.70: flujos de dolares (convicción A1)
+             "cc_cambiaria_prom3m_musd": _serie_ventana("cc_cambiaria_musd", 3, promedio=True),
+             "personas_compras_netas_prom3m_musd": _serie_ventana("personas_compras_netas_musd", 3, promedio=True),
+             "balanza_energetica_musd": _serie_diferencia("ica_exp_cye_musd", "ica_imp_cyl_musd"),
+             "balanza_energetica_12m_musd": _serie_ventana("balanza_energetica_musd", 12, promedio=False),
+             "saldo_comercial_musd": _serie_diferencia("ica_exportaciones_musd", "ica_importaciones_musd"),
+             "saldo_comercial_12m_musd": _serie_ventana("saldo_comercial_musd", 12, promedio=False),
+             # v2.71: tasa real ex ante en pesos (TAMAR TEA vs. REM)
+             "tasa_real_ex_ante_ars": _serie_tasa_real_ars,
+             # v2.72: Fed y diferencial de tasas
+             "descuento_fed_2y": _serie_diferencia("ust_2y", "effr"),
+             "diferencial_tasas_dxy": _serie_diferencial}
 
 
 def leer_serie(con, indicador_id: str, desde: str | None = None, hasta: str | None = None) -> list[tuple[str, float]]:
@@ -930,13 +1048,95 @@ def valores_actuales(con) -> dict[str, dict]:
     return out
 
 
+DXY_DESVIO_AVISO_PCT = 0.5   # v2.71: decision del usuario (04-12)
+
+
+def control_dxy(dxy, dxy_h10) -> dict | None:
+    """Ultima fecha con los dos: DXY de Yahoo vs. el recalculado con la H.10.
+    `aviso` si se separan mas de DXY_DESVIO_AVISO_PCT. Sin fecha comun -> None."""
+    h10 = dict(dxy_h10)
+    comunes = [(f, v) for f, v in dxy if f in h10 and h10[f]]
+    if not comunes:
+        return None
+    f, v = comunes[-1]
+    desvio = (v / h10[f] - 1) * 100
+    return {"control_fecha": f, "dxy_h10": h10[f], "dxy_yahoo": v, "desvio_pct": desvio,
+            "aviso": abs(desvio) > DXY_DESVIO_AVISO_PCT}
+
+
 def _detalle_extra(con, ind: dict, serie, benchmarks: dict) -> dict | None:
     """Contexto que no es la serie en si: horizontes del REM y
     probabilidades de la Fed (detalle_json de benchmarks_macro), MEP/CCL
     de la brecha, acumulado de 20 ruedas de las compras del BCRA."""
     if ind["id"] == "ccl_mep_brecha_pct":
         filas = brecha_ccl_mep_historico(con, desde=(configuracion.hoy() - timedelta(days=30)).isoformat())
-        return {"mep": filas[-1]["mep"], "ccl": filas[-1]["ccl"]} if filas else None
+        if not filas:
+            return None
+        return {"mep": filas[-1]["mep"], "ccl": filas[-1]["ccl"]} | (
+            {"marcas": filas[-1]["marcas"]} if "marcas" in filas[-1] else {})
+    if ind["id"] in ("brecha_minorista_mep_pct", "brecha_mayorista_mep_pct"):
+        oficial = "minorista" if ind["id"] == "brecha_minorista_mep_pct" else "mayorista"
+        filas = brecha_oficial_mep_historico(con, oficial,
+                                             desde=(configuracion.hoy() - timedelta(days=30)).isoformat())
+        if not filas:
+            return None
+        return {"mep": filas[-1]["mep"], "oficial": filas[-1][oficial], "tipo_oficial": oficial} | (
+            {"marcas": filas[-1]["marcas"]} if "marcas" in filas[-1] else {})
+    # v2.70: flujos de dolares. El dato del ultimo mes (3m) y lo que forma cada saldo.
+    if ind["id"] in ("cc_cambiaria_prom3m_musd", "personas_compras_netas_prom3m_musd") and serie:
+        base = ind["id"].replace("_prom3m", "")
+        mes = leer_serie(con, base, desde=serie[-1][0], hasta=serie[-1][0])
+        return {"mes": serie[-1][0], "valor_mes": mes[-1][1]} if mes else None
+    if ind["id"] in ("balanza_energetica_musd", "saldo_comercial_musd") and serie:
+        a, b = (("ica_exp_cye_musd", "ica_imp_cyl_musd") if ind["id"] == "balanza_energetica_musd"
+                else ("ica_exportaciones_musd", "ica_importaciones_musd"))
+        f = serie[-1][0]
+        va, vb = leer_serie(con, a, desde=f, hasta=f), leer_serie(con, b, desde=f, hasta=f)
+        return {"mes": f, "exportaciones": va[-1][1], "importaciones": vb[-1][1]} if va and vb else None
+    if ind["id"] in ("balanza_energetica_12m_musd", "saldo_comercial_12m_musd") and serie:
+        hasta = date.fromisoformat(serie[-1][0])
+        return {"desde": restar_meses(hasta, 11).isoformat()[:7] + "-01", "hasta": serie[-1][0]}
+    # v2.71: control del DXY de Yahoo contra el recalculado con la H.10 (ultima fecha comun).
+    if ind["id"] == "dxy" and serie:
+        return control_dxy(serie, leer_serie(con, "dxy_h10",
+                                             desde=(date.fromisoformat(serie[-1][0]) - timedelta(days=60)).isoformat()))
+    # v2.72: lo que descuenta el mercado, diferencial, FedWatch de 6 meses y dot plot.
+    if ind["id"] == "descuento_fed_2y" and serie:
+        f = serie[-1][0]
+        u2, ef = leer_serie(con, "ust_2y", desde=f, hasta=f), leer_serie(con, "effr", desde=f, hasta=f)
+        return {"regimen": regimen_descuento(serie[-1][1]), "ust_2y": u2[-1][1] if u2 else None,
+                "effr": ef[-1][1] if ef else None}
+    if ind["id"] == "diferencial_tasas_dxy" and serie:
+        f = serie[-1][0]
+        tasas = {k: leer_serie(con, k, desde=f, hasta=f)[-1][1] for k in ("fed_tasa_politica", *PESOS_DXY)}
+        resto = sum(w * tasas[k] for k, w in PESOS_DXY.items())
+        return {"fecha": f, "fed": tasas["fed_tasa_politica"], "promedio_resto": resto,
+                "tasas": {k: tasas[k] for k in PESOS_DXY}}
+    if ind["id"] == "fed_subas_6m" and serie:
+        filas = con.execute("SELECT reunion, tasa_implicita_post, prob_baja, prob_sin_cambio, prob_suba, "
+                            "probabilidades_json, mas_probable, effr, calendario FROM fedwatch_reuniones "
+                            "WHERE fecha_dato = ? ORDER BY reunion;", (serie[-1][0],)).fetchall()
+        if not filas:
+            return None
+        return {"rueda": serie[-1][0], "effr": filas[0][7], "calendario": filas[0][8],
+                "reuniones": [{"reunion": r[0], "tasa_implicita_post": r[1], "prob_baja": r[2],
+                               "prob_sin_cambio": r[3], "prob_suba": r[4],
+                               "probabilidades": json.loads(r[5]), "mas_probable": r[6]} for r in filas]}
+    if ind["id"] == "fed_dot_fin_anio" and serie:
+        f = serie[-1][0]
+        sig = leer_serie(con, "fed_dot_anio_sig", desde=f, hasta=f)
+        fed = json.loads(benchmarks["fed"]) if benchmarks.get("fed") else {}
+        return {"edicion": f, "anio": int(f[:4]), "anio_sig_valor": sig[-1][1] if sig else None,
+                "prox_reunion_fomc": fed.get("prox_reunion_fomc"),
+                "prox_reunion_con_sep": fed.get("prox_reunion_con_sep"), "prox_sep_fomc": fed.get("prox_sep_fomc")}
+    if ind["id"] == "tasa_real_ex_ante_ars" and serie:
+        f = serie[-1][0]
+        tea = leer_serie(con, "tamar_tea", desde=f, hasta=f[:7] + "-31")
+        rem = leer_serie(con, "rem_inflacion_12m", desde=f, hasta=f[:7] + "-31")
+        if tea and rem:
+            return {"mes": f, "tamar_tea_promedio": sum(v for _, v in tea) / len(tea), "ruedas": len(tea),
+                    "rem_inflacion_12m": rem[-1][1]}
+        return None
     if ind["id"] == "prima_riesgo_acciones" and serie:
         pe = leer_serie(con, "pe_forward", desde=serie[-1][0], hasta=serie[-1][0])
         if pe:
@@ -970,6 +1170,18 @@ NOTA_RESERVAS_NETAS = ("metodología: brutas − encajes de depósitos en USD (B
                        "China (el BCRA no publica una serie), los pases (la serie 76 del BCRA no los registra "
                        "desde 2016) ni otros pasivos de corto plazo: SOBREESTIMA las netas")
 NOTA_INDICADOR["reservas_netas_bcra"] = NOTA_RESERVAS_NETAS
+# v2.72
+NOTA_INDICADOR["oro_compras_bc_t"] = ("carga manual del Excel de Gold Demand Trends (Consejo Mundial del Oro, "
+                                      "Goldhub), trimestral: sale ~1 mes después del cierre del trimestre; cargar_oro_bancos_centrales.py con el Excel en descargas/WGC")
+NOTA_INDICADOR["descuento_fed_2y"] = ("régimen propuesto: > 0,75 descuenta subas · 0,25-0,75 neutral · "
+                                      "< 0 descuenta bajas (texto, sin color)")
+NOTA_INDICADOR["diferencial_tasas_dxy"] = ("punto medio de la banda de la Fed − promedio de BCE, BoJ, BoE, BoC, "
+                                           "Riksbank y SNB con los pesos del DXY (57,6/13,6/11,9/9,1/4,2/3,6)")
+# v2.71: el BCRA no publica tasa de politica desde el 10-07-2025 (fin de las LEFI).
+NOTA_INDICADOR["pases_terceros_1d_tna"] = ("tasa de MERCADO (pases entre terceros a 1 día), no de política: el BCRA no "
+                                           "publica tasa de política desde el 10-07-2025")
+NOTA_INDICADOR["tasa_real_ex_ante_ars"] = ("TAMAR en TEA (la del REM es inflación efectiva); umbral verde en borrador, "
+                                           "se calibra con la historia")
 NOTA_INDICADOR["vencimientos_me_reservas_netas_pct"] = ("contra las reservas netas de encajes, sin restar swap ni "
                                                         "pases: el cociente real es mayor")
 # Zonaprop (v2.59): de donde sale cada serie, a la vista en la tarjeta.
@@ -1006,6 +1218,35 @@ NOTA_INDICADOR["ucema_caba_cierre_usd_m2"] = (
     "abril 2020 sin dato en la fuente")
 NOTA_INDICADOR["ucema_caba_descuento_pct"] = (
     "precio de venta vs. precio publicado en las mismas operaciones: el descuento de negociación (negativo)")
+# Brechas cambiarias (v2.69): las tres con el mismo MEP, solo dias habiles.
+_MEP_BRECHAS = ("MEP de PWOS (dolarapi «venta» al cierre de las 17 h; la fuente no informa el bono). "
+                "Solo días hábiles")
+NOTA_INDICADOR["ccl_mep_brecha_pct"] = f"CCL / MEP − 1. {_MEP_BRECHAS}"
+NOTA_INDICADOR["brecha_minorista_mep_pct"] = (
+    f"MEP / oficial minorista − 1; positiva = el MEP es más caro. {_MEP_BRECHAS}; el oficial llega del BCRA el día "
+    "hábil siguiente. Precio sin impuestos ni percepciones. Desde el 26-09-2025 (Com. «A» 8336) quien compra "
+    "oficial no puede operar títulos con liquidación en dólares por 90 días: la brecha mide cuánto vale esa "
+    "restricción. Semáforo propuesto, a calibrar en el comité")
+NOTA_INDICADOR["brecha_mayorista_mep_pct"] = (f"MEP / A3500 − 1. {_MEP_BRECHAS}; el A3500 llega del BCRA el día "
+                                              "hábil siguiente")
+NOTA_INDICADOR["usd_oficial_minorista"] = ("promedio vendedor de los bancos (BCRA, Com. «B» 9791), no la pizarra "
+                                           "de un banco: la del Nación quedó ~0,2 % por debajo (mediana 2025-26)")
+NOTA_INDICADOR["usd_oficial_mayorista"] = "tipo de cambio de referencia Com. «A» 3500 (el de los dollar-linked)"
+# Flujos de dolares (v2.70, convicción A1).
+_CC = ("cuenta corriente del BALANCE CAMBIARIO del BCRA (lo que pasó por el mercado de cambios: bienes, servicios, "
+       "intereses y utilidades), no la de la balanza de pagos del INDEC. El BCRA revisa meses ya publicados")
+NOTA_INDICADOR["cc_cambiaria_musd"] = _CC
+NOTA_INDICADOR["cc_cambiaria_prom3m_musd"] = f"promedio de los últimos 3 meses (solo con los 3). {_CC}"
+_PH = ("compras de billetes y transferencias de divisas sin fines específicos de personas humanas, netas de "
+       "ventas (+ = compran). Parte de lo comprado queda depositado en bancos locales: no todo sale del sistema")
+NOTA_INDICADOR["personas_compras_netas_musd"] = _PH
+NOTA_INDICADOR["personas_compras_netas_prom3m_musd"] = f"promedio de los últimos 3 meses (solo con los 3). {_PH}"
+_ENERGIA = ("exportaciones de combustibles y energía (rubro CyE) − importaciones de combustibles y lubricantes (uso "
+            "CyL), INDEC. Los últimos meses son provisorios")
+NOTA_INDICADOR["balanza_energetica_musd"] = _ENERGIA
+NOTA_INDICADOR["balanza_energetica_12m_musd"] = f"suma de 12 meses (solo con los 12). {_ENERGIA}"
+NOTA_INDICADOR["saldo_comercial_musd"] = "exportaciones − importaciones de bienes (INDEC, ICA); últimos meses provisorios"
+NOTA_INDICADOR["saldo_comercial_12m_musd"] = "suma de 12 meses (solo con los 12) del saldo comercial de bienes del INDEC"
 
 
 # Cordoba (pedido del usuario, 2026-11-19): la tarjeta dice de cuando es el ultimo
@@ -1041,6 +1282,8 @@ def listar_indicadores(con, hoy: date | None = None) -> list[dict]:
     hoy = hoy or configuracion.hoy()
     anot = anotaciones(con)
     benchmarks = dict(con.execute("SELECT clave, detalle_json FROM benchmarks_macro;").fetchall())
+    import alerta_klr     # import tardio: alerta_klr importa este modulo
+    klr = alerta_klr.marcas(alerta_klr.estado(con, hoy))
     out = []
     for ind in catalogo(con):
         serie = leer_serie(con, ind["id"])
@@ -1067,6 +1310,8 @@ def listar_indicadores(con, hoy: date | None = None) -> list[dict]:
             **estado_indicador(metricas["valor"], metricas["delta_3m"], a, venc["dato_vencido"]),
             "detalle": _detalle_extra(con, ind, serie, benchmarks),
             "nota_ventana": _nota_ventana(ind["id"], metricas["fecha"]),
+            # v2.73: testigo del sistema de alerta temprana (KLR), aparte del semaforo; None si no es testigo.
+            "klr": klr.get(ind["id"]),
         })
     return out
 

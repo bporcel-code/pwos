@@ -31,6 +31,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import cargar_usd_a3500
+import control_mep
 from backup_sqlite import backup_consistente
 
 from dry_run_precios import (
@@ -172,6 +173,18 @@ def importar(ahora: datetime | None = None):
         )
     except Exception as e:
         print(f"AVISO: no se pudo actualizar USD_A3500 desde el BCRA ({type(e).__name__}: {e}).")
+
+    # Control de la captura del MEP (v2.70): contra AL30/AL30D de Rava del mismo dia; si el
+    # desvio pasa de 2 % queda marcada como dudosa y el Dashboard avisa. No tumba los precios.
+    try:
+        r = control_mep.controlar_dia(DB_PATH, fecha_hoy)
+        if r is None:
+            print("Control del MEP: sin captura de dolarapi o sin rueda en Rava hoy.")
+        else:
+            print(f"Control del MEP: {r['mep']} vs AL30/AL30D {r['implicito']} ({r['desvio_pct']:+.2f} %)"
+                  + (" -> CAPTURA DUDOSA (marcada)" if r["dudosa"] else ""))
+    except Exception as e:
+        print(f"AVISO: no se pudo controlar el MEP contra AL30/AL30D ({type(e).__name__}: {e}).")
 
 
 if __name__ == "__main__":

@@ -262,16 +262,26 @@ def tarea_precios_fx(ctx: Contexto, solo_detectar: bool = False):
     faltan = _faltantes_precios(ctx, activos, dias_corridos(ctx.inicio, ctx.fin), "precios_fx")
     if solo_detectar or not faltan:
         return {"faltantes": sum(len(v) for v in faltan.values())}
+    import fx_argentinadatos as fxad
     urls = {"USD_MEP": MEP_URL, "USD_CCL": CCL_URL}
     a_insertar, restantes = [], {}
     for (aid, tk), fechas in faltan.items():
         r = requests.get(urls[tk], timeout=30, headers={"User-Agent": "pwos-puesta-al-dia"})
         r.raise_for_status()
         serie = {f["fecha"]: float(f["venta"]) for f in r.json() if f.get("venta")}
-        for f in fechas:
-            if f in serie:
-                a_insertar.append((aid, f, serie[f], "ARS", "argentinadatos_historico_diario"))
-        restantes[(aid, tk)] = {f for f in fechas if f not in serie}
+        # v2.69: desde 2026-09 argentinadatos fecha cada cierre con el dia siguiente; el desfase se
+        # detecta contra las capturas propias de dolarapi y, si no es claro, no se rellena nada.
+        desfase, conteo = fxad.detectar_desfase(serie, fxad.capturas_propias(ctx.ro, tk, ctx.hoy))
+        if desfase is None:
+            ctx.log("precios_fx", "alerta", None, 0, "argentinadatos",
+                    f"{tk}: desfase de fecha de argentinadatos sin confirmar, no se rellena ({conteo})")
+            restantes[(aid, tk)] = set(fechas)
+            continue
+        valores = {f: fxad.valor_en(serie, f, desfase) for f in fechas}
+        for f, v in valores.items():
+            if v is not None:
+                a_insertar.append((aid, f, v, "ARS", "argentinadatos_historico_diario"))
+        restantes[(aid, tk)] = {f for f, v in valores.items() if v is None}
     n = _insertar_precios(ctx, a_insertar)
     if n:
         ctx.log("precios_fx", "relleno", None, n, "argentinadatos_historico_diario", "MEP/CCL")

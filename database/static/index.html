@@ -14,6 +14,8 @@
         <p class="autor" id="autor"></p>
         <p class="subtitulo" id="subtitulo">Cargando...</p>
         <p class="subtitulo" id="cotizaciones-estado"></p>
+        <p class="subtitulo cotizaciones-aviso" id="avisos-precios" hidden></p>
+        <p class="subtitulo cotizaciones-aviso" id="aviso-espacio" hidden></p>
       </div>
       <div class="metricas" id="metricas-header">
         <div class="metrica-grupo metrica-principal" id="tarjeta-patrimonio">
@@ -40,6 +42,8 @@
       <button type="button" data-vista="analisis-bonos">Bonos</button>
       <button type="button" data-vista="analisis-acciones">Acciones</button>
       <button type="button" data-vista="real-estate">Real Estate</button>
+      <span class="menu-patrimonio" id="menu-patrimonio" hidden></span>
+      <button type="button" class="menu-restablecer" id="menu-restablecer" title="Vuelve los paneles y secciones de esta solapa a como vienen por defecto">Restablecer vista</button>
     </nav>
 
     <div id="vista-dashboard">
@@ -91,11 +95,81 @@
           </table>
         </div>
       </section>
+    </main>
 
-      <section class="panel" id="panel-flujo">
+    <!-- Resumen de tenencias (2026-12-01): top 10 por valor; la tabla completa vive en su solapa. -->
+    <div class="resumen-tenencias">
+      <section class="panel panel-resumen-tenencias" id="panel-mis-bonos">
         <div class="panel-header">
-          <h2>Flujo de pagos mensual</h2>
-          <div class="flujo-controles">
+          <h2>Mis bonos</h2>
+          <span class="resumen-tenencias-sub" id="mis-bonos-sub"></span>
+        </div>
+        <div class="eventos-wrap">
+          <table class="eventos-tabla resumen-tenencias-tabla" data-resumen="bonos">
+            <thead>
+              <tr>
+                <th data-sort="ticker">Ticker</th>
+                <th data-sort="valor">Valor USD</th>
+                <th data-sort="peso" title="% de los activos totales (antes de restar deudas)">Peso&nbsp;%</th>
+                <th data-sort="gp_usd" title="Mismo cálculo que Ganancia / pérdida por activo; puede diferir del Retorno total del ciclo que muestra Bonos en tenencia">G/P (precio) USD</th>
+                <th data-sort="gp_pct" title="Mismo cálculo que Ganancia / pérdida por activo; puede diferir del Retorno total del ciclo que muestra Bonos en tenencia">G/P (precio) %</th>
+              </tr>
+            </thead>
+            <tbody id="mis-bonos-body"><tr><td colspan="5" class="eventos-vacio">Cargando...</td></tr></tbody>
+          </table>
+        </div>
+        <button type="button" class="resumen-tenencias-ver-todo" data-vista="analisis-bonos" data-panel="panel-rotacion">Ver todo en Bonos →</button>
+      </section>
+      <section class="panel panel-resumen-tenencias" id="panel-mis-acciones">
+        <div class="panel-header">
+          <h2>Mis acciones</h2>
+          <span class="resumen-tenencias-sub" id="mis-acciones-sub"></span>
+        </div>
+        <div class="eventos-wrap">
+          <table class="eventos-tabla resumen-tenencias-tabla" data-resumen="acciones">
+            <thead>
+              <tr>
+                <th data-sort="ticker">Ticker</th>
+                <th data-sort="valor">Valor USD</th>
+                <th data-sort="peso" title="% de los activos totales (antes de restar deudas)">Peso&nbsp;%</th>
+                <th data-sort="gp_usd" title="Mismo cálculo que Ganancia / pérdida por activo; puede diferir del Retorno total del ciclo que muestra Bonos en tenencia">G/P (precio) USD</th>
+                <th data-sort="gp_pct" title="Mismo cálculo que Ganancia / pérdida por activo; puede diferir del Retorno total del ciclo que muestra Bonos en tenencia">G/P (precio) %</th>
+              </tr>
+            </thead>
+            <tbody id="mis-acciones-body"><tr><td colspan="5" class="eventos-vacio">Cargando...</td></tr></tbody>
+          </table>
+        </div>
+        <button type="button" class="resumen-tenencias-ver-todo" data-vista="analisis-acciones" data-panel="panel-tenencias-rv">Ver todo en Acciones →</button>
+      </section>
+    </div>
+
+
+    <!-- Flujo de pagos: fila propia a todo el ancho, debajo de las tarjetas de bonos y acciones (2026-12-02). -->
+    <section class="panel panel-flujo-standalone" id="panel-flujo">
+      <div class="panel-header">
+        <h2 class="flujo-titulo">Flujo de pagos mensual<span class="flujo-info" tabindex="0" aria-label="Cómo leer este panel">ⓘ<span class="flujo-info-texto" role="tooltip">Todo es estimado hasta que entra a la cuenta: los pesos se pasan a USD al MEP de hoy. &quot;A confirmar&quot; = ya debería haber entrado; la próxima ronda incremental lo confirma y muestra la diferencia con lo real.</span></span></h2>
+      </div>
+      <!-- KPIs del flujo (2026-12-02): mes en curso, proximos 3 meses y promedio de renta vs. objetivo. -->
+      <div class="flujo-kpis" id="flujo-kpis"></div>
+      <div class="flujo-cuerpo">
+        <!-- Grafico a todo el ancho (2026-12-02): ventana de 12 meses con flechas, eje Y en USD. -->
+        <div class="flujo-col-grafico">
+          <div class="flujo-nav">
+            <span class="flujo-rango" id="flujo-rango"></span>
+            <button type="button" class="flujo-toggle flujo-flecha" id="flujo-prev" aria-label="12 meses antes">‹</button>
+            <button type="button" class="flujo-toggle flujo-flecha" id="flujo-next" aria-label="12 meses después">›</button>
+          </div>
+          <div class="flujo-grafico" id="flujo-chart"></div>
+          <div class="flujo-leyenda" id="flujo-leyenda"></div>
+        </div>
+        <div class="flujo-filtro-mes hidden" id="flujo-filtro-mes"></div>
+        <div class="flujo-col-tabla">
+          <!-- Controles de la tabla (2026-12-02): Proximos | Historial y el filtro de riesgo. -->
+          <div class="flujo-tabla-controles">
+            <div class="flujo-segmentado" role="group" aria-label="Qué cobros mostrar">
+              <button type="button" id="flujo-seg-proximos" aria-pressed="true">Próximos</button>
+              <button type="button" id="flujo-seg-historial" aria-pressed="false">Historial</button>
+            </div>
             <select class="riesgo-select" id="riesgo-filtro">
               <option value="todos">Riesgo: todos</option>
               <option value="Conservador">Conservador</option>
@@ -103,31 +177,32 @@
               <option value="Arriesgado">Arriesgado</option>
               <option value="No verificable">No verificable</option>
             </select>
-            <button type="button" class="flujo-toggle" id="flujo-toggle">Ver todo</button>
+          </div>
+          <!-- Tabla (2026-12-02): filas de una linea, sin scroll interno; "Mostrar más" crece en el lugar. -->
+          <div class="eventos-wrap flujo-tabla-wrap">
+            <table class="eventos-tabla flujo-tabla">
+              <thead>
+                <tr>
+                  <th>Fecha</th>
+                  <th>Activo</th>
+                  <th>Contenedor</th>
+                  <th><span class="flujo-th-largo">Monto </span>USD</th>
+                  <th>Estado</th>
+                </tr>
+              </thead>
+              <tbody id="eventos-body"></tbody>
+            </table>
+          </div>
+          <div class="flujo-botones">
+            <span class="flujo-tabla-info" id="flujo-tabla-info"></span>
+            <button type="button" class="flujo-toggle hidden" id="flujo-mostrar-mas">Mostrar más</button>
+            <button type="button" class="flujo-toggle hidden" id="flujo-mostrar-menos">Mostrar menos</button>
           </div>
         </div>
-        <div class="flujo-chart" id="flujo-chart"></div>
-        <div class="flujo-leyenda" id="flujo-leyenda">
-          <span id="tabla-filtro-info"></span>
-        </div>
-        <div class="eventos-wrap">
-          <table class="eventos-tabla">
-            <thead>
-              <tr>
-                <th>Fecha</th>
-                <th>Concepto</th>
-                <th>Entra en</th>
-                <th style="text-align:right">Monto</th>
-                <th>Estado</th>
-              </tr>
-            </thead>
-            <tbody id="eventos-body"></tbody>
-          </table>
-        </div>
-        <button type="button" class="flujo-toggle eventos-ver-todo hidden" id="eventos-ver-todo">Ver todo</button>
-        <p class="eventos-nota" id="flujo-nota">Todo es estimado hasta que entra a la cuenta: los pesos se pasan a USD al MEP de hoy. "A confirmar" = ya debería haber entrado; la próxima ronda incremental lo confirma y muestra la diferencia con lo real.</p>
-      </section>
-    </main>
+      </div>
+      <!-- Solo para el aviso de sincronizacion (la nota de lectura esta en el ⓘ del titulo). -->
+      <p class="eventos-nota hidden" id="flujo-nota"></p>
+    </section>
 
     <section class="panel panel-rendimiento-standalone" id="panel-rendimiento">
       <div class="panel-header">
@@ -239,7 +314,7 @@
       <div class="panel-header">
         <div>
           <h2>Herramientas de diagnóstico</h2>
-          <p class="rendimiento-subtitulo">Riesgo de la cartera, sensibilidad a tasas, renta fija y comisiones por broker.</p>
+          <p class="rendimiento-subtitulo">Riesgo de la cartera, sensibilidad a tasas, renta fija, comisiones por broker y liquidez en dólares.</p>
         </div>
       </div>
       <div class="diagnostico-grid">
@@ -263,6 +338,11 @@
           <p class="metrica-valor" id="comisiones-total">—</p>
           <p class="metrica-detalle" id="comisiones-total-detalle"></p>
         </div>
+        <div class="metrica-grupo">
+          <p class="metrica-label">Liquidez USD</p>
+          <p class="metrica-valor" id="liquidez-total">—</p>
+          <p class="metrica-detalle" id="liquidez-total-detalle"></p>
+        </div>
         <!-- Aca van a entrar las tarjetas del monitoreo de la asignacion (desvio contra pesos objetivo,
              contribucion al riesgo, diversificacion efectiva): ver ESTADO. -->
       </div>
@@ -284,6 +364,40 @@
         <div class="comisiones-contenido" id="comisiones-contenido"></div>
         <p class="eventos-nota" id="comisiones-nota"></p>
       </div>
+      <div class="comisiones-detalle" id="liquidez-detalle">
+        <div class="comisiones-cabecera">
+          <p class="metrica-label">Liquidez en dólares sin riesgo de precio</p>
+          <div class="dim-selector" id="liquidez-vista">
+            <button type="button" data-vista="caucion" class="activo">Caución</button>
+            <button type="button" data-vista="money_market">Money market</button>
+            <button type="button" data-vista="plazo_fijo">Plazo fijo</button>
+          </div>
+          <button type="button" class="simulador-btn-sec" id="liquidez-pf-btn">+ Tasa de plazo fijo</button>
+        </div>
+        <form class="tesis-form" id="liquidez-pf-form" hidden>
+          <div class="tesis-form-fila">
+            <label>Banco
+              <input type="text" id="liquidez-pf-banco" list="liquidez-pf-bancos" maxlength="60" required />
+              <datalist id="liquidez-pf-bancos"></datalist>
+            </label>
+            <label>TNA (%)
+              <input type="number" id="liquidez-pf-tna" step="0.01" min="0" max="20" required placeholder="1.25" />
+            </label>
+            <label>Plazo (días)
+              <input type="number" id="liquidez-pf-plazo" step="1" min="1" max="400" value="30" required />
+            </label>
+            <label>Fecha
+              <input type="date" id="liquidez-pf-fecha" required />
+            </label>
+          </div>
+          <div class="tesis-form-fila">
+            <button type="submit" class="simulador-btn-sec" id="liquidez-pf-guardar">Guardar</button>
+            <span class="eventos-nota" id="liquidez-pf-error" hidden></span>
+          </div>
+        </form>
+        <div class="comisiones-contenido" id="liquidez-contenido"></div>
+        <p class="eventos-nota" id="liquidez-nota"></p>
+      </div>
     </section>
 
     <section class="panel panel-efectivo-standalone" id="panel-efectivo">
@@ -298,18 +412,49 @@
           <thead>
             <tr>
               <th>Contenedor</th>
-              <th style="text-align:right">ARS disponible</th>
-              <th style="text-align:right">USD disponible</th>
-              <th style="text-align:right">ARS caución</th>
-              <th style="text-align:right">USD caución</th>
-              <th style="text-align:right">ARS plazo fijo</th>
-              <th style="text-align:right">USD plazo fijo</th>
-              <th style="text-align:right">USD cable</th>
+              <th>ARS disponible</th>
+              <th>USD disponible</th>
+              <th>ARS caución</th>
+              <th>USD caución</th>
+              <th>ARS plazo fijo</th>
+              <th>USD plazo fijo</th>
+              <th>USD cable</th>
             </tr>
           </thead>
           <tbody id="efectivo-body"></tbody>
         </table>
       </div>
+    </section>
+
+    <!-- Ingreso contra metas (2026-12-08, ticket del vault, Marco A3b): /api/ingreso-cartera. -->
+    <section class="panel" id="panel-ingreso-metas">
+      <div class="panel-header">
+        <div>
+          <h2>Ingreso contra metas</h2>
+          <p class="rendimiento-subtitulo" id="metas-subtitulo">Cargando...</p>
+        </div>
+      </div>
+      <div class="flujo-kpis" id="metas-kpis"></div>
+      <div class="metas-tabla-wrap">
+        <table class="eventos-tabla metas-tabla">
+          <thead>
+            <tr>
+              <th rowspan="2">Meta</th>
+              <th rowspan="2"><span class="metas-largo">USD / mes</span><span class="metas-corto">USD</span></th>
+              <th colspan="2"><span class="metas-largo">Cobrado · 12 m</span><span class="metas-corto">Cobrado</span></th>
+              <th colspan="2"><span class="metas-largo">Proyectado · 12 m</span><span class="metas-corto">Proyect.</span></th>
+            </tr>
+            <tr>
+              <th><span class="metas-largo">con alquileres</span><span class="metas-corto">con alq.</span></th><th><span class="metas-largo">sin alquileres</span><span class="metas-corto">sin alq.</span></th>
+              <th><span class="metas-largo">con alquileres</span><span class="metas-corto">con alq.</span></th><th><span class="metas-largo">sin alquileres</span><span class="metas-corto">sin alq.</span></th>
+            </tr>
+          </thead>
+          <tbody id="metas-tabla-body"></tbody>
+        </table>
+      </div>
+      <div class="flujo-grafico metas-grafico" id="metas-chart"></div>
+      <div class="flujo-leyenda" id="metas-leyenda"></div>
+      <p class="eventos-nota" id="metas-nota"></p>
     </section>
 
     <section class="panel panel-tesis-standalone" id="panel-tesis-cartera">
@@ -333,6 +478,9 @@
               <option value="media">Media</option>
               <option value="baja">Baja</option>
             </select>
+          </label>
+          <label>Próxima revisión
+            <input type="date" id="tesis-cartera-form-proxima-revision" />
           </label>
         </div>
         <label class="tesis-form-fila-full">Tesis / meta
@@ -376,7 +524,8 @@
           <p class="macro-leyenda"><span class="macro-estado-verde">● Verde: sin alerta</span> · <span class="macro-estado-amarillo">● Amarillo: cruzó el umbral</span> · <span class="macro-estado-rojo">● Rojo: cruzó el rojo</span> · <span class="macro-estado-gris">● Gris: contexto o dato vencido</span> · <span class="macro-estado-verde">✓: objetivo cumplido</span></p>
         </div>
       </div>
-      <div class="macro-grid" id="macro-grid"></div>
+      <nav class="macro-indice" id="macro-indice" aria-label="Secciones de indicadores"></nav>
+      <div class="macro-secciones" id="macro-grid"></div>
     </section>
     </div>
 
@@ -653,7 +802,7 @@
           <option value="USD">USD</option>
         </select>
       </div>
-      <div class="eventos-wrap">
+      <div class="eventos-wrap tabla-fija">
         <table class="eventos-tabla" id="rotacion-tabla">
           <thead>
             <tr>
@@ -668,15 +817,19 @@
               <th data-sort="paridad_pct">Paridad&nbsp;%</th>
               <th data-sort="invertido_usd">Invertido&nbsp;(USD)</th>
               <th data-sort="valorizacion_usd">Valoriz.&nbsp;(USD)</th>
+              <th data-sort="cobros_acumulados_usd" title="Cupones y amortizaciones cobrados en el ciclo vigente, en USD">Cobros&nbsp;(USD)</th>
+              <th data-sort="retorno_precio_pct" title="(valor hoy + ventas − invertido) / invertido, ciclo vigente">Solo&nbsp;precio</th>
+              <th data-sort="retorno_total_pct" class="col-rendimiento" title="Precio + cupones + amortizaciones sobre lo invertido (ciclo vigente, en USD)">Retorno&nbsp;total</th>
+              <th data-sort="tir_tenencia_pct" class="col-rendimiento" title="Tasa anual de tus flujos reales, con fechas; poco confiable con menos de 12 meses">TIR&nbsp;tenencia&nbsp;(XIRR)</th>
               <th data-sort="tir_entrada_pct">TIR&nbsp;entr.</th>
               <th data-sort="tir_hoy_pct">TIR&nbsp;hoy</th>
-              <th data-sort="compresion_pp">Compr.</th>
+              <th data-sort="compresion_pp" title="TIR de entrada − TIR de hoy, en puntos porcentuales. Positiva: el precio subió y es candidato a rotar. No es el rendimiento de la tenencia">Compresión&nbsp;TIR&nbsp;(pp)</th>
             </tr>
           </thead>
           <tbody id="rotacion-body"></tbody>
         </table>
       </div>
-      <p class="eventos-nota">PPC y Precio: por VN 100, en la moneda de pago del bono. Duration: Macaulay, en años, de Rava (misma fuente que "Mercado de bonos"). Invertido: cada compra al MEP/CCL de su fecha (mismo criterio que Ganancia/pérdida). Compresión = TIR de entrada − TIR de hoy; en naranja si supera 3 pp. Bonos CER (marca "R"): TIR real, por encima del CER — precio y cronograma llevados a unidades reales con el CER del BCRA (10 días hábiles de rezago). Bonos dollar-linked: en USD; si entraron por canje, la entrada representativa es lo invertido en el bono original. Categoría: mismo clasificador que "Mercado de bonos". Carry % y BPV (DV01) de cada posición: ver la tabla "Breakeven de tasa" (debajo) — se sacaron de acá para no repetir columnas entre las 2 tablas (2026-09-11). Clic en un encabezado para ordenar.</p>
+      <p class="eventos-nota">PPC y Precio: por VN 100, en la moneda de pago del bono. Duration: Macaulay, en años, de Rava (misma fuente que "Mercado de bonos"). Invertido: cada compra al MEP/CCL de su fecha (mismo criterio que Ganancia/pérdida). Compresión = TIR de entrada − TIR de hoy; en naranja si supera 3 pp. Bonos CER (marca "R"): TIR real, por encima del CER — precio y cronograma llevados a unidades reales con el CER del BCRA (10 días hábiles de rezago). Bonos dollar-linked: en USD; si entraron por canje, la entrada representativa es lo invertido en el bono original. Categoría: mismo clasificador que "Mercado de bonos". Carry % y BPV (DV01) de cada posición: ver la tabla "Breakeven de tasa" (debajo) — se sacaron de acá para no repetir columnas entre las 2 tablas (2026-09-11). Retorno (2026-11-30): ciclo vigente (desde la última vez que la tenencia estuvo en 0; un bono de canje, la cadena entera), en USD, cada flujo al dólar de su fecha. «Solo precio» = (valor hoy + ventas − invertido) / invertido; <strong>«Retorno total»</strong> suma los cupones y amortizaciones cobrados; <strong>«TIR tenencia (XIRR)»</strong> = tasa anual de compras, ventas, cobros y valor de hoy con sus fechas (vacía con menos de 90 días; poco confiable con menos de 12 meses). Esas dos son las medidas de rendimiento. «Compresión TIR (pp)» no lo es: TIR de entrada − TIR de hoy; positiva = el precio subió (candidato a rotar). <strong>*</strong> = incluye cobros sin verificar (salen del cronograma, todavía sin movimiento real). Clic en un encabezado para ordenar.</p>
     </section>
 
     <section class="panel panel-breakeven-standalone" id="panel-breakeven">
@@ -792,7 +945,6 @@
     <div id="vista-analisis-acciones" class="hidden">
 
     <div class="acc-encabezado">
-      <h2 class="acc-titulo">Análisis — Acciones</h2>
       <p class="acc-fuente" id="acc-fuente">Precios en USD · Datos: cargando...</p>
     </div>
 
@@ -833,7 +985,7 @@
           </div>
           <button type="button" class="panel-toggle" data-panel="panel-tenencias-rv" aria-label="Contraer/expandir panel">▾</button>
         </div>
-        <div class="eventos-wrap acc-tenencias-wrap">
+        <div class="eventos-wrap acc-tenencias-wrap tabla-fija">
           <table class="eventos-tabla">
             <thead>
               <tr>
@@ -841,6 +993,9 @@
                 <th>Cubeta</th>
                 <th style="text-align:right">Cantidad</th>
                 <th style="text-align:right">Valor USD</th>
+                <th style="text-align:right" title="(valor hoy + ventas − invertido) / invertido, ciclo vigente, en USD (CEDEARs al CCL de cada fecha)">Solo precio</th>
+                <th style="text-align:right" title="Suma los dividendos cobrados en el ciclo vigente. * = incluye cobros sin verificar">Total</th>
+                <th style="text-align:right" title="TIR de la tenencia: XIRR de compras, ventas, dividendos y valor de hoy (vacía con menos de 90 días)">TIR tenencia</th>
                 <th>% de la RV</th>
                 <th style="text-align:right">Peso obj.</th>
                 <th>Tesis</th>

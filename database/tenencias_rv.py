@@ -26,6 +26,7 @@ from graham_rv import leer_fundamentales, leer_tesis_valuacion, valuacion
 from indicadores_rv import indicadores_activos, semaforo_de
 from parametros_rv import leer_parametros
 from rebalanceo_rv import TIPOS_RENTA_VARIABLE
+from retorno_total import campos_api, retorno_por_ticker
 
 SIN_CLASIFICAR = "Sin clasificar"
 
@@ -90,6 +91,8 @@ def tenencias_rv(con, mep: float, ccl: float, patrimonio_bruto_usd: float, hoy: 
     sin_valuar = sorted(p["ticker"] for p in abiertas if p["valor_actual_usd"] is None)
 
     total_rv = sum(p["valor_actual_usd"] for p in valuadas)
+    # Retorno total (precio + dividendos, ciclo vigente, TIR): retorno_total.py.
+    retornos = retorno_por_ticker(con, mep, ccl)
     tesis = _tesis_por_ticker(con)
     fundamentales = leer_fundamentales(con)
     tesis_valuacion = leer_tesis_valuacion(con)
@@ -123,6 +126,7 @@ def tenencias_rv(con, mep: float, ccl: float, patrimonio_bruto_usd: float, hoy: 
             "sector": fund.get("sector") if fund else None,   # fundamentales_rv (Yahoo + SECTOR_MANUAL)
             "supera_tope_rv": pct_rv > tope_rv,
             "supera_tope_patrimonio": pct_pat is not None and pct_pat > tope_pat,
+            **campos_api(retornos.get(p["ticker"])),
         })
     posiciones.sort(key=lambda f: -f["valor_usd"])
 

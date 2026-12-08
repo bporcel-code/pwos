@@ -101,7 +101,7 @@ Con `PWOS_MODO=demo` (lo pone `demo.env`) la API es de solo lectura: las altas, 
 - Fechas: ninguna tesis ni reflexión cita un dato posterior a su fecha, y ningún bono se compra antes de un pago que el cronograma público no trae.
 - Privacidad: los textos de la base se pasan por el escáner de la publicación.
 - Ortografía: los textos del inversor (tesis, reflexiones, anotaciones, fases, notas y descripciones) no tienen palabras sin tilde o sin eñe.
-- Nada en vivo: ningún endpoint sale a la red (se intercepta también lo que respondería la caché), y ningún dato guardado tiene fecha posterior al corte. Los benchmarks que los cargadores traen "del día" se llevan al último valor de su serie hasta el corte, y las probabilidades de la Fed salen de las liquidaciones de CME del día de corte.
+- Nada en vivo: ningún endpoint sale a la red (se intercepta también lo que respondería la caché), y ningún dato guardado tiene fecha posterior al corte. Los benchmarks que los cargadores traen "del día" se llevan al último valor de su serie hasta el corte, y el FedWatch por reunión se recorta al corte como cualquier serie: CME no deja consultar ruedas viejas, así que si la demo se genera después del corte ese detalle queda vacío (no se inventa).
 
 ## Limitaciones
 

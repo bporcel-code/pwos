@@ -48,6 +48,7 @@ reporta agregado por broker, no por ticker.
 import re
 from datetime import date
 
+import calendario_flujo  # exclusiones del interes bancario (contenedores y categoria Alquileres)
 import configuracion
 import dashboard  # PATRONES_AMORTIZACION_TEXTO, AMORTIZACIONES_CONFIRMADAS_MANUAL
 from valorizacion import parte_propia, pct_de, pct_propiedad_por_cuenta
@@ -114,19 +115,35 @@ def _fx_historico_o_actual(con, moneda_fx: str, fecha: str, mep: float, ccl: flo
     return (ccl if moneda_fx == "USD_CCL" else mep), True
 
 
-def _movimientos_candidatos(con, anio: int):
-    """`monto` ya en la parte propia (contenedor compartido, ADR-032)."""
+def _movimientos_candidatos(con, desde: str, hasta: str):
+    """`monto` ya en la parte propia (contenedor compartido, ADR-032).
+    Rango de fechas inclusivo (2026-12-08: antes era un año calendario; el
+    ingreso de la cartera necesita ventanas moviles, ver ingreso_cartera.py)."""
     pcts = pct_propiedad_por_cuenta(con)
     filas = con.execute("""
-        SELECT m.id, co.nombre, m.descripcion, m.fecha, m.moneda, m.monto, c.id
+        SELECT m.id, co.nombre, m.descripcion, m.fecha, m.moneda, m.monto, c.id, co.tipo, m.categoria_id
         FROM movimientos m
         JOIN cuentas c ON c.id = m.cuenta_destino_id
         JOIN contenedores co ON co.id = c.contenedor_id
         WHERE m.tipo = 'renta' AND m.naturaleza = 'efectivo'
-          AND strftime('%Y', m.fecha) = ?
+          AND m.fecha >= ? AND m.fecha <= ?
         ORDER BY co.nombre, m.fecha;
-    """, (str(anio),)).fetchall()
-    return [(*f[:5], parte_propia(f[5], pct_de(pcts, f[6]))) for f in filas]
+    """, (desde, hasta)).fetchall()
+    return [(*f[:5], parte_propia(f[5], pct_de(pcts, f[6])), f[7], f[8]) for f in filas]
+
+
+def _categorias_alquiler(con) -> set:
+    """ids de la categoria 'Alquileres' y sus hijas: un alquiler que entra a
+    un banco/billetera ya se cuenta en la tabla `alquileres` (mismo criterio
+    que calendario_flujo.flujos_otros_pasivos)."""
+    nombres = calendario_flujo.CATEGORIAS_EXCLUIDAS_OTROS_PASIVOS
+    marcas = ",".join("?" * len(nombres))
+    return {r[0] for r in con.execute(f"""
+        WITH RECURSIVE ex(id) AS (
+            SELECT id FROM categorias WHERE nombre IN ({marcas})
+            UNION ALL
+            SELECT c.id FROM categorias c JOIN ex ON c.categoria_padre_id = ex.id
+        ) SELECT id FROM ex;""", nombres).fetchall()}
 
 
 def _ids_cierre_nominal(con) -> set:
@@ -153,38 +170,55 @@ def _es_amortizacion_textual(broker: str, ticker: str | None, descripcion: str) 
     return False
 
 
-def calcular_renta_y_dividendos_cobrados(con, mep: float, ccl: float, anio: int | None = None) -> dict:
-    """Devuelve {"anio", "renta_bonos": {...}, "dividendos": {...}} con
-    los montos YA COBRADOS en el año (no proyectados) en USD, separando
-    renta de bonos (excluye caucion y amortizacion) de dividendos de
-    acciones/CEDEARs en efectivo (excluye lo en_especie, tratado aparte
-    via ADR-010 -- nunca llega con naturaleza='efectivo')."""
-    anio = anio or configuracion.hoy().year
+def cobros_clasificados(con, mep: float, ccl: float, desde: str, hasta: str) -> list[dict]:
+    """Cada movimiento `renta` en efectivo que entra a una cuenta entre
+    `desde` y `hasta` (inclusive), con su `categoria` -- el unico lugar del
+    criterio, lo usan el panel de renta cobrada y ingreso_cartera.py:
+
+      caucion                 interes de caucion (patrones del broker)
+      amortizacion            capital devuelto (cierre de nominal o texto)
+      renta                   cupon de bono
+      dividendo / dividendo_sin_atribuir
+      interes_bancario        interes de plazo fijo o cuenta remunerada en un
+                              banco/billetera (2026-12-08: antes caia en
+                              no_clasificado; mismo filtro que
+                              calendario_flujo.flujos_otros_pasivos)
+      excluido_otros_pasivos  banco/billetera excluido a mano, o un alquiler
+                              (ya contado en la tabla `alquileres`)
+      no_clasificado          broker sin clasificador o texto no reconocido
+
+    `monto_usd` al FX de la fecha del cobro (CCL para tickers CCL, MEP el
+    resto); `aproximado=True` si no habia FX historico y se uso el de hoy.
+    Montos ya en la parte propia (ADR-032)."""
     ids_cierre_nominal = _ids_cierre_nominal(con)
     tipo_por_ticker = dict(con.execute("SELECT ticker, tipo FROM activos;").fetchall())
+    categorias_alquiler = _categorias_alquiler(con)
+    excluidos = calendario_flujo.CONTENEDORES_EXCLUIDOS_OTROS_PASIVOS
 
-    renta_por_broker: dict[str, float] = {}
-    renta_aproximada = False
-    dividendos_por_ticker: dict[str, float] = {}
-    dividendos_sin_atribuir_por_broker: dict[str, float] = {}
-    dividendos_aproximado = False
-    no_clasificados = []
-
-    for movimiento_id, broker, descripcion, fecha, moneda, monto in _movimientos_candidatos(con, anio):
-        texto_normalizado = descripcion.lower()
-        if _es_caucion(broker, texto_normalizado):
-            continue
-        if movimiento_id in ids_cierre_nominal:
-            continue  # amortizacion 100%, capital no rendimiento
-
-        clasificador = _clasificador(broker)
-        if clasificador is None:
-            no_clasificados.append((broker, descripcion, monto, moneda))
-            continue
-        categoria, ticker = clasificador(descripcion, movimiento_id)
-
-        if categoria == "amortizacion" or _es_amortizacion_textual(broker, ticker, descripcion):
-            continue  # amortizacion parcial (texto), capital no rendimiento
+    resultado = []
+    for (movimiento_id, contenedor, descripcion, fecha, moneda, monto,
+         tipo_contenedor, categoria_id) in _movimientos_candidatos(con, desde, hasta):
+        texto_normalizado = (descripcion or "").lower()
+        ticker = None
+        if _es_caucion(contenedor, texto_normalizado):
+            categoria = "caucion"
+        elif movimiento_id in ids_cierre_nominal:
+            categoria = "amortizacion"  # amortizacion 100%, capital no rendimiento
+        elif tipo_contenedor in ("banco", "billetera_virtual"):
+            if contenedor in excluidos or categoria_id in categorias_alquiler:
+                categoria = "excluido_otros_pasivos"
+            else:
+                categoria = "interes_bancario"
+        else:
+            clasificador = _clasificador(contenedor)
+            if clasificador is None:
+                categoria = "no_clasificado"
+            else:
+                categoria, ticker = clasificador(descripcion, movimiento_id)
+                if categoria == "amortizacion" or _es_amortizacion_textual(contenedor, ticker, descripcion):
+                    categoria = "amortizacion"  # amortizacion parcial (texto)
+                elif categoria not in ("renta", "dividendo", "dividendo_sin_atribuir"):
+                    categoria = "no_clasificado"
 
         if moneda in ("USD", "USD_CCL"):
             monto_usd, aproximado = monto, False
@@ -193,19 +227,53 @@ def calcular_renta_y_dividendos_cobrados(con, mep: float, ccl: float, anio: int 
             fx, aproximado = _fx_historico_o_actual(con, moneda_fx, fecha, mep, ccl)
             monto_usd = monto / fx
 
+        resultado.append({
+            "movimiento_id": movimiento_id, "contenedor": contenedor,
+            "tipo_contenedor": tipo_contenedor, "fecha": fecha, "descripcion": descripcion,
+            "moneda": moneda, "monto": monto, "categoria": categoria, "ticker": ticker,
+            "monto_usd": monto_usd, "aproximado": aproximado,
+        })
+    return resultado
+
+
+def calcular_renta_y_dividendos_cobrados(con, mep: float, ccl: float, anio: int | None = None) -> dict:
+    """Devuelve {"anio", "renta_bonos": {...}, "dividendos": {...},
+    "interes_bancario": {...}} con los montos YA COBRADOS en el año (no
+    proyectados) en USD, separando renta de bonos (excluye caucion y
+    amortizacion) de dividendos de acciones/CEDEARs en efectivo (excluye lo
+    en_especie, tratado aparte via ADR-010 -- nunca llega con
+    naturaleza='efectivo'). `interes_bancario` (2026-12-08): interes de plazo
+    fijo y cuentas remuneradas, que antes figuraba en `no_clasificados`."""
+    anio = anio or configuracion.hoy().year
+
+    renta_por_broker: dict[str, float] = {}
+    renta_aproximada = False
+    dividendos_por_ticker: dict[str, float] = {}
+    dividendos_sin_atribuir_por_broker: dict[str, float] = {}
+    dividendos_aproximado = False
+    interes_por_contenedor: dict[str, float] = {}
+    interes_aproximado = False
+    no_clasificados = []
+
+    for c in cobros_clasificados(con, mep, ccl, f"{anio}-01-01", f"{anio}-12-31"):
+        categoria, contenedor, monto_usd, aproximado = c["categoria"], c["contenedor"], c["monto_usd"], c["aproximado"]
         if categoria == "dividendo":
-            dividendos_por_ticker[ticker] = dividendos_por_ticker.get(ticker, 0.0) + monto_usd
+            dividendos_por_ticker[c["ticker"]] = dividendos_por_ticker.get(c["ticker"], 0.0) + monto_usd
             dividendos_aproximado = dividendos_aproximado or aproximado
         elif categoria == "dividendo_sin_atribuir":
-            dividendos_sin_atribuir_por_broker[broker] = (
-                dividendos_sin_atribuir_por_broker.get(broker, 0.0) + monto_usd
+            dividendos_sin_atribuir_por_broker[contenedor] = (
+                dividendos_sin_atribuir_por_broker.get(contenedor, 0.0) + monto_usd
             )
             dividendos_aproximado = dividendos_aproximado or aproximado
         elif categoria == "renta":
-            renta_por_broker[broker] = renta_por_broker.get(broker, 0.0) + monto_usd
+            renta_por_broker[contenedor] = renta_por_broker.get(contenedor, 0.0) + monto_usd
             renta_aproximada = renta_aproximada or aproximado
-        else:
-            no_clasificados.append((broker, descripcion, monto, moneda))
+        elif categoria == "interes_bancario":
+            interes_por_contenedor[contenedor] = interes_por_contenedor.get(contenedor, 0.0) + monto_usd
+            interes_aproximado = interes_aproximado or aproximado
+        elif categoria == "no_clasificado":
+            no_clasificados.append((contenedor, c["descripcion"], c["monto"], c["moneda"]))
+        # caucion, amortizacion y excluido_otros_pasivos: no son renta de este panel
 
     return {
         "anio": anio,
@@ -228,6 +296,13 @@ def calcular_renta_y_dividendos_cobrados(con, mep: float, ccl: float, anio: int 
                 sum(dividendos_por_ticker.values()) + sum(dividendos_sin_atribuir_por_broker.values()), 2
             ),
             "aproximado": dividendos_aproximado,
+        },
+        "interes_bancario": {
+            "por_contenedor": [
+                {"contenedor": k, "monto_usd": round(v, 2)} for k, v in sorted(interes_por_contenedor.items())
+            ],
+            "total_usd": round(sum(interes_por_contenedor.values()), 2),
+            "aproximado": interes_aproximado,
         },
         "no_clasificados": [
             {"contenedor": b, "descripcion": d, "monto": m, "moneda": mo}

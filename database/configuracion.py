@@ -77,6 +77,26 @@ def ruta_db() -> Path:
     return Path(get("db_path", default=str(_DB_LOCAL)))
 
 
+def rutas_db_real() -> set[Path]:
+    """Las rutas por las que se llega a la base real: el `db_path` del JSON
+    (la base del usuario, fuera del repo) y el pwos.db junto al codigo si no esta vacio
+    (bind mount de Docker)."""
+    rutas = {Path(get("db_path", default=str(_DB_LOCAL)))}
+    if _DB_LOCAL.exists() and _DB_LOCAL.stat().st_size > 0:
+        rutas.add(_DB_LOCAL)
+    return {r.resolve() for r in rutas}
+
+
+def exigir_copia(db_path: Path) -> Path:
+    """Modo ensayo (regla del 2026-12-04, tras el incidente de
+    cargar_benchmarks_macro): corta con SystemExit si `db_path` es la base
+    real; si no, la devuelve. Todo script que escribe en una base acepta
+    `--db` y, con `--ensayo`, llama a esta funcion antes de abrirla."""
+    if Path(db_path).resolve() in rutas_db_real():
+        raise SystemExit(f"--ensayo: {db_path} es la base real. Pasale --db con la ruta de una copia.")
+    return Path(db_path)
+
+
 def ruta_backups() -> Path:
     """backups/ junto al codigo si la base es la local (Docker: los dos son
     bind mounts); si no, `backups_dir` del JSON."""

@@ -27,7 +27,13 @@ Estado de la tarjeta (v2.57): cada fila trae ademas `estado_indicador`, el color
 de la tarjeta de su indicador (indicadores_macro.estado_indicador, la misma
 funcion que el semaforo y el grafico) y `objetivo_cumplido`. `cruzado` sigue
 siendo el umbral PROPIO de la tesis, que puede ser distinto del de la tarjeta.
+
+Indicadores de cartera (2026-12-08, alarmas_cartera.py): `cartera_*`, valor
+calculado al vuelo sobre la cartera (solo si hay algun umbral que los use),
+sin vencimiento ni color de tarjeta; traen `detalle` (texto con el desglose)
+y `nombre`/`unidad` del catalogo de cartera.
 """
+import alarmas_cartera
 from indicadores_macro import cumple as _cumple
 from indicadores_macro import estados_de as _estados_de
 from indicadores_macro import valores_actuales as _valores_actuales
@@ -64,9 +70,28 @@ def chequear_umbrales(con, tesis_tabla: str | None = None, tesis_id: int | None 
         params,
     ).fetchall()
 
-    estados = _estados_de(con, [f[3] for f in filas], hoy)
+    de_cartera = {f[3] for f in filas if alarmas_cartera.es_indicador_cartera(f[3])}
+    valores_cartera = alarmas_cartera.valores_actuales(con, hoy, de_cartera) if de_cartera else {}
+    estados = _estados_de(con, [f[3] for f in filas if f[3] not in de_cartera], hoy)
     resultado = []
     for umbral_id, tt, tesis_id, indicador, operador, valor_umbral, accion in filas:
+        if indicador in de_cartera:
+            info = alarmas_cartera.INDICADORES[indicador]
+            actual = valores_cartera.get(indicador)
+            valor_actual = actual["valor"] if actual else None
+            resultado.append({
+                "umbral_id": umbral_id, "tesis_tabla": tt, "tesis_id": tesis_id, "indicador": indicador,
+                "operador": operador, "valor_umbral": valor_umbral, "valor_actual": valor_actual,
+                "fecha_valor_actual": actual["fecha"] if actual else None,
+                "cruzado": (_cumple(operador, valor_actual, valor_umbral, inclusivo=info["inclusivo"])
+                            if valor_actual is not None else False),
+                "dato_vencido": False, "dias_sin_dato": None, "max_dias_sin_dato": None,
+                "cruzado_dato_vencido": None, "accion": accion,
+                "estado_indicador": "gris", "objetivo_cumplido": False,
+                "de_cartera": True, "nombre": info["nombre"], "unidad": info["unidad"],
+                "inclusivo": info["inclusivo"], "detalle": actual["detalle"] if actual else None,
+            })
+            continue
         actual = valores_actuales.get(indicador)
         valor_actual = actual["valor"] if actual else None
         fecha_valor_actual = actual["fecha"] if actual else None

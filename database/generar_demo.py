@@ -420,6 +420,11 @@ def fase_cierres(ctx) -> None:
         n = con.execute(f"DELETE FROM {tabla} WHERE fecha > ?;", (ctx.corte,)).rowcount
         if n:
             LOG(f"  recorte al corte: {n} filas de {tabla} posteriores al {ctx.corte}")
+    # CME no deja consultar ruedas viejas: el FedWatch por reunion que trae el
+    # cargador es el del dia de generacion. Se recorta igual que la serie.
+    n = con.execute("DELETE FROM fedwatch_reuniones WHERE fecha_dato > ?;", (ctx.corte,)).rowcount
+    if n:
+        LOG(f"  recorte al corte: {n} filas de fedwatch_reuniones posteriores al {ctx.corte}")
     _benchmarks_al_corte(con, ctx.corte)
     con.commit()
     con.execute("VACUUM;")

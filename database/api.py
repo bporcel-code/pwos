@@ -27,6 +27,8 @@ la primera version): la proteccion hoy es enteramente perimetral
 (Tailscale), no de la aplicacion.
 """
 import json
+import alarmas_cartera
+import ingreso_metas
 import re
 import subprocess
 import sqlite3
@@ -64,6 +66,8 @@ from dashboard import (
 from renta_dividendos import calcular_renta_y_dividendos_cobrados
 from movimientos_gastos import listar_movimientos_gastos
 from tir_bonos import rotacion_bonos, sensibilidad_tasa_cartera
+from cobros_especie import cobros_por_especie
+from retorno_total import campos_api, retorno_por_ticker
 from breakeven_implicito import breakeven_inflacion, devaluacion_implicita
 from tesis_bonos import crear_tesis, actualizar_tesis, eliminar_tesis, listar_tesis
 from tesis_acciones import (
@@ -88,6 +92,8 @@ from snapshot_portafolio import armar_snapshot
 from tesis_umbrales import (
     crear_umbral, listar_umbrales_de_tesis, eliminar_umbral, eliminar_umbrales_de_tesis,
 )
+import brecha_cambiaria
+import control_mep
 from brecha_cambiaria import brecha_ccl_mep_historico
 from alertas_umbrales import chequear_umbrales
 from cargar_mercado_renta_fija_historico import listar_historico as listar_historico_rf
@@ -97,6 +103,7 @@ import indicadores_macro
 import series_clases_activo
 import bitacora_cartera
 import patrimonio_diario
+import alerta_klr
 import cargas_macro
 from calendario_flujo import calendario_flujo_mensual, flujos_otros_pasivos
 import flujo_estimado
@@ -388,12 +395,33 @@ def rotacion_bonos_endpoint():
             f["ticker"]: f["invertido_usd"]
             for f in calcular_ganancia_por_activo(con, mep, ccl)
         }
+        # Retorno total (2026-11-30): cupones y amortizaciones cobrados, ciclo
+        # vigente y TIR de la tenencia -- retorno_total.py / cobros_especie.py.
+        retornos = retorno_por_ticker(con, mep, ccl)
         for fila in filas:
             # Un bono que entro por canje (monto 0) sale de Ganancia con invertido None:
             # queda el invertido representativo que ya puso rotacion_bonos.
             invertido = invertido_por_ticker.get(fila["ticker"])
             fila["invertido_usd"] = invertido if invertido is not None else fila.get("invertido_usd")
+            fila.update(campos_api(retornos.get(fila["ticker"])))
         return filas
+    finally:
+        con.close()
+
+
+@app.get("/api/cobros-especie")
+def cobros_especie_endpoint(ticker: str | None = None):
+    """Cobros de cupon, amortizacion y dividendo atribuidos a cada especie
+    (cobros_especie.py), con `verificado=False` para los que salen del
+    cronograma sin movimiento real. `a_confirmar` / `sin_atribuir`: los
+    `renta` que no se pudieron asignar (se resuelven con
+    `renta.cobros_atribuidos_manual` en la configuracion)."""
+    con = _conectar()
+    try:
+        r = cobros_por_especie(con)
+        if ticker:
+            r["cobros"] = [c for c in r["cobros"] if c["ticker"] == ticker.upper()]
+        return r
     finally:
         con.close()
 
@@ -867,6 +895,7 @@ class TesisCarteraBody(BaseModel):
     tesis: str
     riesgos: str | None = None
     conviccion: str | None = None
+    proxima_revision: str | None = None
 
 
 class TesisCarteraUpdateBody(BaseModel):
@@ -877,6 +906,7 @@ class TesisCarteraUpdateBody(BaseModel):
     estado: str | None = None
     reflexion_final: str | None = None
     fecha_reflexion: str | None = None
+    proxima_revision: str | None = None  # "" borra la fecha
 
 
 @app.get("/api/tesis-cartera")
@@ -899,6 +929,7 @@ def tesis_cartera_crear(body: TesisCarteraBody):
         nuevo_id = crear_tesis_cartera(
             con, fecha=body.fecha, tesis=body.tesis,
             riesgos=body.riesgos, conviccion=body.conviccion,
+            proxima_revision=body.proxima_revision,
         )
         return {"ok": True, "id": nuevo_id}
     except ValueError as e:
@@ -1202,6 +1233,73 @@ def comisiones_brokers_endpoint(tamanio: float = 1000):
     con = _conectar()
     try:
         return comisiones_brokers(con, tamanio)
+    finally:
+        con.close()
+
+
+@app.get("/api/liquidez-usd")
+def liquidez_usd_endpoint():
+    """Alternativas de liquidez en dolares sin riesgo de precio (v2.67): caucion
+    en dolares por broker (tasa neta de arancel y derechos), fondos money market
+    en dolares y plazo fijo en dolares, en formato comparable (TNA bruta, costo,
+    TNA neta, plazo de salida, riesgo de precio) + la mejor tasa neta de cada
+    tipo. Solo lectura (liquidez_usd.py). Sin dato = null con el motivo."""
+    import liquidez_usd
+    con = _conectar()
+    try:
+        return liquidez_usd.alternativas(con)
+    finally:
+        con.close()
+
+
+@app.post("/api/refrescar-liquidez-usd")
+def refrescar_liquidez_usd(partes: str = "caucion,money_market,plazo_fijo"):
+    """Lo llama n8n (v2.67): a diario `partes=caucion,money_market`, semanal
+    `partes=plazo_fijo`. Cada parte por separado (una fuente caida no frena a
+    las otras); si alguna falla, HTTP 500 con el detalle y lo que si se cargo
+    queda. Sin backup por corrida (OK del usuario pendiente): tablas de referencia
+    chicas, corre antes del backup diario de precios (18:05)."""
+    import liquidez_usd
+    lista = [p.strip() for p in partes.split(",") if p.strip()]
+    con = _conectar()
+    try:
+        con.execute("BEGIN;")
+        try:
+            res = liquidez_usd.refrescar(con, lista)
+        except ValueError as e:
+            con.execute("ROLLBACK;")
+            raise HTTPException(status_code=400, detail=str(e))
+        con.execute("COMMIT;")
+        ok = con.execute("PRAGMA integrity_check;").fetchone()[0]
+        res["integrity_check"] = ok
+        if not res["ok"] or ok != "ok":
+            raise HTTPException(status_code=500, detail=res)
+        return res
+    finally:
+        con.close()
+
+
+class PlazoFijoManualBody(BaseModel):
+    banco: str
+    tna: float
+    fecha: str
+    plazo_dias: int = 30
+    notas: str | None = None
+
+
+@app.post("/api/liquidez-usd/plazo-fijo-manual")
+def liquidez_usd_pf_manual(body: PlazoFijoManualBody):
+    """Tasa de plazo fijo en dolares de un banco, cargada a mano desde el
+    homebanking (v2.67; semanal, de los bancos que elija el usuario). Origen
+    'manual' con su fecha. Repetir banco/plazo/fecha corrige la tasa."""
+    import liquidez_usd
+    con = _conectar()
+    try:
+        res = liquidez_usd.cargar_pf_manual(con, body.banco, body.tna, body.fecha, body.plazo_dias, body.notas)
+        con.commit()
+        return {"ok": True, **res}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     finally:
         con.close()
 
@@ -2720,6 +2818,16 @@ def puesta_al_dia_log(limite: int = Query(50, ge=1, le=500)):
 
 MACRO_REFRESH_SCRIPT = "cargar_benchmarks_macro.py"
 MACRO_REFRESH_TIMEOUT_SEG = 120  # xlsx del BCRA + BLS + NY Fed + cme-fedwatch + yfinance
+# 05-12: un solo cargador macro por vez (benchmarks, indicadores, backfill).
+# A las 19 h la corrida de n8n se trabo con dos manuales lanzadas encima
+# ("database is locked"), y las dos manuales, en paralelo, pasaron los 300 s.
+# La segunda llamada recibe 409 y no arranca otro subproceso.
+_cargador_macro_lock = threading.Lock()
+
+
+def _tomar_cargador_macro(que: str) -> None:
+    if not _cargador_macro_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail=f"ya hay un cargador macro en curso; {que} no se corre encima")
 
 
 def _anotar_corrida_fallida(origen: str, desde, error: str, tanda: int | None = None) -> None:
@@ -2748,11 +2856,19 @@ def refrescar_macro():
     100% derivada de fuentes externas, re-ejecutable, tolerante a fallos
     por benchmark. No necesita credenciales (todas las fuentes son
     publicas sin key) -- corre bien dentro del contenedor. Pensado para
-    n8n, cadencia diaria."""
+    n8n, cadencia diaria. 409 si ya corre otro cargador macro."""
+    _tomar_cargador_macro("el refresco de benchmarks")
+    try:
+        return _refrescar_macro()
+    finally:
+        _cargador_macro_lock.release()
+
+
+def _refrescar_macro() -> dict:
     desde = cargas_macro.ahora_utc()
     try:
         resultado = subprocess.run(
-            [sys.executable, MACRO_REFRESH_SCRIPT],
+            [sys.executable, MACRO_REFRESH_SCRIPT, "--db", str(DB_PATH)],  # la base de la API (regla --db, 04-12)
             cwd=DATABASE_DIR,
             capture_output=True,
             text=True,
@@ -2894,10 +3010,53 @@ def refrescar_inmobiliario():
     return cuerpo
 
 
+FLUJOS_DOLARES_SCRIPT = "cargar_flujos_dolares.py"
+# Anexo del BCRA (~19 MB, el cubo del mercado de cambios tarda ~1-2 min en leerse) + busqueda e ICA del INDEC.
+FLUJOS_DOLARES_TIMEOUT_SEG = 600
+
+
+@app.post("/api/refrescar-flujos-dolares")
+def refrescar_flujos_dolares():
+    """Corre cargar_flujos_dolares.py (v2.70, convicción A1): cuenta corriente cambiaria y
+    compras netas de personas humanas (anexo del balance cambiario del BCRA) e intercambio
+    comercial del INDEC (exportaciones, importaciones, combustibles). Cadencia SEMANAL (job
+    de n8n de los lunes): solo baja y procesa lo que cambio desde la ultima corrida."""
+    desde = cargas_macro.ahora_utc()
+    try:
+        resultado = subprocess.run([sys.executable, FLUJOS_DOLARES_SCRIPT], cwd=DATABASE_DIR, capture_output=True,
+                                   text=True, timeout=FLUJOS_DOLARES_TIMEOUT_SEG)
+    except subprocess.TimeoutExpired:
+        _anotar_corrida_fallida("flujos_dolares", desde,
+                                f"la corrida no termino en {FLUJOS_DOLARES_TIMEOUT_SEG}s (timeout)")
+        raise HTTPException(status_code=504,
+                            detail=f"refresco de flujos de dolares no termino en {FLUJOS_DOLARES_TIMEOUT_SEG}s")
+    cuerpo = {"ok": resultado.returncode == 0, "returncode": resultado.returncode,
+              "stdout": resultado.stdout, "stderr": resultado.stderr}
+    if resultado.returncode != 0:
+        _anotar_corrida_fallida("flujos_dolares", desde, "la corrida termino con error: "
+                                + (resultado.stderr.strip().splitlines()
+                                   or resultado.stdout.strip().splitlines() or ["sin detalle"])[-1][:300])
+        raise HTTPException(status_code=500, detail=cuerpo)
+    return cuerpo
+
+
+@app.get("/api/avisos-precios")
+def avisos_precios():
+    """v2.70: capturas del MEP marcadas como dudosas en los ultimos dias (control contra
+    AL30/AL30D, control_mep.py), para el aviso del Dashboard."""
+    con = _conectar()
+    try:
+        return control_mep.avisos(con)
+    finally:
+        con.close()
+
+
 CLASES_ACTIVO_SCRIPT = "cargar_series_clases_activo.py"
 # yfinance (^SP500TR, ACWI, ARGT: toda la historia), FRED (CPIAUCNS) y BCRA (var. 1194, 2 paginas): < 1 min
-# medido el 2026-11-21 (v2.61), mas hasta 90 s de reintentos por fuente si yfinance devuelve vacio.
-CLASES_ACTIVO_TIMEOUT_SEG = 300
+# medido el 2026-11-21 (v2.61), mas hasta 90 s de reintentos por fuente si yfinance devuelve vacio. v2.68: +
+# MSCI, FRED DGS10/20, BCRA var. 12, alquiler e informes nuevos de IDECBA: ~1 min medido el 2026-11-25 (2 min 20 s
+# con un corte del CDN del GCBA y su reintento); la 1ra carga de los 41 informes, 8 min, se hace a mano.
+CLASES_ACTIVO_TIMEOUT_SEG = 600
 
 
 @app.post("/api/refrescar-clases-activo")
@@ -2932,7 +3091,12 @@ def series_clases_activo_endpoint(clase: str | None = None, desde: str | None = 
     indice, retorno nominal y real por mes, marcas (faltante, default,
     cambio_de_indice, alquiler_arrastrado_Nm, sin_cpi), fuente, metodo,
     limitaciones y confianza. `clase`: una sola (ver series_clases_activo.CLASES);
-    `desde`: AAAA-MM (el indice arranca en 100 ahi); `meses=false`: solo el resumen."""
+    `desde`: AAAA-MM (el indice arranca en 100 ahi); `meses=false`: solo el resumen.
+    v2.68 (2026-11-25): Tesoro de EE.UU. 10 y 20 anios (con `validacion` contra
+    IEF/TLT), Merval desde 1999 (marcas dolar_1a1, dolar_ccl_implicito,
+    cambio_de_dolar), MSCI Argentina con dividendos, carry en pesos (marca
+    corralito), real estate de CABA anual (GCBA) y trimestral (IDECBA) con
+    `frecuencia`, y `rentabilidad_caba` (contexto, no entra en retornos)."""
     con = _conectar()
     try:
         return series_clases_activo.series(con, clase=clase, desde=desde, incluir_meses=meses)
@@ -3068,7 +3232,8 @@ def macro_historico_endpoint(clave: str, desde: str | None = None, hasta: str | 
 # calculan al vuelo en cada GET, no se guardan.
 # ------------------------------------------------------------------
 INDICADORES_MACRO_SCRIPT = "cargar_indicadores_macro.py"
-INDICADORES_MACRO_REFRESCO_TIMEOUT_SEG = 300   # FRED + BCRA + Excel ITCRM (~3,6 MB) + yfinance
+INDICADORES_MACRO_REFRESCO_TIMEOUT_SEG = 540   # 05-12: sola tarda ~274 s desde la v2.72 (BIS, calendario FRED ~50 s,
+                                               # FactSet de 17 s a 2 min); debajo de los 600 s del nodo de n8n
 INDICADORES_MACRO_BACKFILL_TIMEOUT_SEG = 900   # historia completa de un indicador (o de todos)
 
 
@@ -3119,9 +3284,45 @@ def refrescar_indicadores_macro(tanda: int | None = None):
     {indicador, filas_nuevas, filas_actualizadas, ultima_fecha, error}
     por indicador. `tanda` opcional: solo los indicadores de esa tanda
     de la Epica 21. Si falta la API key de FRED, sus indicadores vienen
-    con error "falta FRED_API_KEY" y el resto se carga igual."""
+    con error "falta FRED_API_KEY" y el resto se carga igual. 409 si ya
+    corre otro cargador macro; al terminar (bien, con error o por timeout)
+    guarda el nivel KLR del dia (`alerta_klr` en la respuesta)."""
     args = ["--tanda", str(tanda)] if tanda is not None else []
-    return _correr_cargador_indicadores(args, INDICADORES_MACRO_REFRESCO_TIMEOUT_SEG, tanda, refresco=True)
+    _tomar_cargador_macro("el refresco de indicadores macro")
+    try:
+        try:
+            r = _correr_cargador_indicadores(args, INDICADORES_MACRO_REFRESCO_TIMEOUT_SEG, tanda, refresco=True)
+        finally:
+            # 05-12: el nivel KLR del dia no depende de que el cargador termine
+            # (va al final del script y un timeout lo saltea): se guarda con lo
+            # que haya en la base, salga bien, con error o por timeout.
+            klr = _guardar_nivel_klr()
+        r["alerta_klr"] = klr
+        return r
+    finally:
+        _cargador_macro_lock.release()
+
+
+def _guardar_nivel_klr() -> str:
+    """Fila 'diario' de hoy en klr_nivel_diario (alerta_klr.guardar_dia), en su
+    propia transaccion. Nunca tapa el resultado del refresco: un fallo se
+    devuelve como texto."""
+    try:
+        con = sqlite3.connect(DB_PATH, isolation_level=None, timeout=30)
+        try:
+            con.execute("BEGIN IMMEDIATE;")
+            try:
+                msg = alerta_klr.guardar_dia(con)
+                con.execute("COMMIT;")
+            except BaseException:
+                con.execute("ROLLBACK;")
+                raise
+        finally:
+            con.close()
+    except Exception as e:
+        msg = f"klr_nivel_diario: FALLO ({type(e).__name__}: {e})"
+    print(msg)
+    return msg
 
 
 @app.post("/api/backfill-indicadores-macro")
@@ -3129,7 +3330,11 @@ def backfill_indicadores_macro(indicador: str | None = None):
     """Carga historica (manual, una vez): la historia completa que la
     fuente permita de verdad, nunca interpolada. Sin `indicador`, todos."""
     args = ["--backfill"] + (["--indicador", indicador] if indicador else [])
-    return _correr_cargador_indicadores(args, INDICADORES_MACRO_BACKFILL_TIMEOUT_SEG)
+    _tomar_cargador_macro("el backfill de indicadores macro")
+    try:
+        return _correr_cargador_indicadores(args, INDICADORES_MACRO_BACKFILL_TIMEOUT_SEG)
+    finally:
+        _cargador_macro_lock.release()
 
 
 MANTENIMIENTO_BACKUPS_SCRIPT = "mantenimiento_backups.py"
@@ -3139,9 +3344,12 @@ MANTENIMIENTO_BACKUPS_TIMEOUT_SEG = 600  # la 1ra corrida comprime ~170 archivos
 @app.post("/api/mantenimiento-backups")
 def mantenimiento_backups(aplicar: bool = False):
     """Compresion + retencion de los backups de pwos.db (2026-09-30, ver
-    mantenimiento_backups.py para la politica). Por defecto SOLO simula;
-    n8n lo llama con `?aplicar=true` 1 vez por dia. Devuelve el resumen
-    (archivos, MB antes/despues, cuantos se borraron/comprimieron, errores)."""
+    mantenimiento_backups.py para la politica; nueva el 2026-11-27). Por
+    defecto SOLO simula; n8n lo llama con `?aplicar=true` cada 3 horas (desde
+    el 27-11; antes 1 vez por dia). Devuelve el resumen (archivos, MB
+    antes/despues, cuantos se borraron/comprimieron, espacio libre, errores);
+    con errores (incluido "no se borra nada" si el backup mas nuevo no pasa
+    integrity_check) responde 500 para que n8n mande el mail."""
     args = [sys.executable, MANTENIMIENTO_BACKUPS_SCRIPT] + (["--aplicar"] if aplicar else [])
     try:
         resultado = subprocess.run(args, cwd=DATABASE_DIR, capture_output=True, text=True,
@@ -3156,6 +3364,15 @@ def mantenimiento_backups(aplicar: bool = False):
     if resumen["errores"]:
         raise HTTPException(status_code=500, detail=resumen)   # que n8n lo marque como fallo y mande el mail
     return resumen
+
+
+@app.get("/api/espacio-backups")
+def espacio_backups():
+    """v2.71 (retencion de backups): espacio libre del volumen de los backups (V:; el
+    contenedor lo ve por el bind mount) y si esta por debajo del umbral (1 GB) para
+    el aviso del encabezado. Cuantos backups hay y cuanto ocupan."""
+    import mantenimiento_backups as mb
+    return mb.resumen_carpeta(configuracion.ruta_backups())
 
 
 @app.get("/api/rendimiento-provisorio")
@@ -3207,6 +3424,28 @@ def config_ui_endpoint():
     return out
 
 
+@app.get("/api/ingreso-cartera")
+def ingreso_cartera_endpoint():
+    """Ingreso de la cartera contra las metas de renta (2026-12-08, ticket del
+    vault, Marco §A3b): cobrado de los ultimos 12 meses y del año (USD de hoy,
+    deflactado por CPI de EE.UU.), proyectado de los proximos 12 meses (sin
+    verificar), % de cada meta con y sin alquileres y semaforo de la vigente.
+    Solo lectura; ver ingreso_metas.py."""
+    con = _conectar()
+    try:
+        return ingreso_metas.ingreso_contra_metas(con)
+    finally:
+        con.close()
+
+
+@app.get("/api/indicadores-cartera")
+def indicadores_cartera_endpoint():
+    """Indicadores de CARTERA para los umbrales de la tesis de cartera
+    (alarmas_cartera.py, 2026-12-08): mismo formato que
+    /api/indicadores-catalogo, calculados al vuelo, sin serie guardada."""
+    return alarmas_cartera.catalogo()
+
+
 @app.get("/api/indicadores-catalogo")
 def indicadores_catalogo_endpoint():
     """Lista de indicadores activos (id, nombre, unidad, seccion...). De
@@ -3247,7 +3486,25 @@ def calendario_datos_endpoint():
     con = _conectar()
     try:
         filas = cargas_macro.agregar_actualizacion(con, indicadores_macro.listar_indicadores(con))
-        return cargas_macro.calendario_datos(filas)
+        out = cargas_macro.calendario_datos(filas)
+        # v2.73: nivel del sistema de alerta temprana (KLR) con los testigos prendidos (null sin configurar).
+        out["alerta_klr"] = alerta_klr.estado(con)
+        return out
+    finally:
+        con.close()
+
+
+@app.get("/api/alerta-klr")
+def alerta_klr_endpoint(meses: int = 24):
+    """Sistema de alerta temprana de la deuda (KLR, v2.73): nivel de hoy al
+    vuelo (testigos con valor, fecha, umbral y si estan prendidos; cierres de
+    los dos meses anteriores) y el cierre de cada mes de `klr_nivel_diario`
+    (los ultimos `meses`; 'reconstruido' antes de la v2.73). null en `estado`
+    si la base no tiene testigos configurados."""
+    con = _conectar()
+    try:
+        return {"estado": alerta_klr.estado(con),
+                "cierres_mensuales": alerta_klr.historia_mensual(con, max(1, min(meses, 240)))}
     finally:
         con.close()
 
@@ -3393,14 +3650,43 @@ def maquina_economica_fases(semaforo: str):
 
 @app.get("/api/indicadores-macro/{indicador_id}/serie")
 def indicador_macro_serie(indicador_id: str, desde: str | None = None):
-    """Serie para el grafico de la tarjeta, [{fecha, valor}]."""
+    """Serie para el grafico de la tarjeta, [{fecha, valor}]. v2.69: los puntos de las
+    brechas cambiarias cuyo precio tiene una marca (`precios_marcas`) traen `marcas`."""
     con = _conectar()
     try:
         try:
             indicadores_macro.validar_indicador(con, indicador_id)
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e))
-        return [{"fecha": f, "valor": v} for f, v in indicadores_macro.leer_serie(con, indicador_id, desde=desde)]
+        marcas = brecha_cambiaria.marcas_de_indicador(con, indicador_id, desde)
+        out = []
+        for f, v in indicadores_macro.leer_serie(con, indicador_id, desde=desde):
+            punto = {"fecha": f, "valor": v}
+            if f in marcas:
+                punto["marcas"] = marcas[f]
+            out.append(punto)
+        return out
+    finally:
+        con.close()
+
+
+@app.get("/api/precios-marcas")
+def precios_marcas_endpoint(ticker: str | None = None):
+    """v2.69: precios puntuales marcados (copia de un cierre anterior, captura dudosa,
+    reemplazado por otra fuente), con el valor y la fuente actuales de la fila."""
+    con = _conectar()
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='precios_marcas';").fetchone():
+            return []
+        sql = ("SELECT a.ticker, m.fecha, m.marca, m.detalle, p.precio, p.fuente FROM precios_marcas m "
+               "JOIN activos a ON a.id = m.activo_id "
+               "LEFT JOIN precios p ON p.activo_id = m.activo_id AND p.fecha = m.fecha")
+        params: tuple = ()
+        if ticker:
+            sql += " WHERE a.ticker = ?"
+            params = (ticker,)
+        cols = ("ticker", "fecha", "marca", "detalle", "precio", "fuente")
+        return [dict(zip(cols, r)) for r in con.execute(sql + " ORDER BY m.fecha, a.ticker;", params)]
     finally:
         con.close()
 

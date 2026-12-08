@@ -37,6 +37,7 @@ Uso:
     python cargar_indicadores_macro.py --db COPIA.db          # contra una copia
 """
 import argparse
+import csv
 import io
 import json
 import re
@@ -55,6 +56,7 @@ import requests
 import cargas_macro as cm
 import indicadores_macro as im
 from backup_sqlite import backup_consistente
+import alerta_klr
 import configuracion
 
 DB_PATH = configuracion.ruta_db()
@@ -69,6 +71,15 @@ BCRA_ID_PF_USD = 1193   # "Tasa de interes de depositos a plazo fijo en dolares"
 # Reservas netas de encajes (v2.56, bloque 7): lo que se resta de las brutas. La variable 76 (pases
 # pasivos en USD) no se usa: esta en 0 desde 2016 y no registra el REPO de jun-2025.
 BCRA_ID_ENCAJES_USD = 1243   # "Cuentas corrientes en moneda extranjera en el BCRA" (MUSD), diaria
+# Brechas cambiarias (v2.69): oficial minorista = promedio vendedor de los bancos (Com. B 9791), desde
+# 2010-06-01, el dia habil siguiente. El mayorista (variable 5, A3500) ya lo carga cargar_usd_a3500.py.
+BCRA_ID_TC_MINORISTA = 4     # "Tipo de cambio minorista (promedio vendedor)" ($ por USD), diaria
+# v2.71: tasas en pesos. La de politica (160) no se publica desde el 10-07-2025 (fin de las LEFI).
+BCRA_ID_TAMAR_TNA = 44       # "Tasa de interes TAMAR de bancos privados" (% TNA), desde 2024-10
+BCRA_ID_TAMAR_TEA = 45       # idem en TEA
+BCRA_ID_BADLAR_TNA = 7       # "Tasa de interes BADLAR de bancos privados" (% TNA), desde 1999
+BCRA_ID_PASES_TERCEROS_1D = 150   # "Tasa de interes por operaciones de pases entre terceros a 1 dia" (mercado)
+BCRA_ID_POLITICA = 160       # "Tasas de interes de politica monetaria" (% TNA), 2015-12 a 2025-07
 # 2026-11-06: el BCRA renombro el archivo; el viejo (Pdfs/.../ITCRMSerie.xlsx) sigue respondiendo
 # HTTP 200 pero quedo congelado en el 16-10 (por eso no daba error). La URL vigente sale del link de
 # bcra.gob.ar/PublicacionesEstadisticas/Indices_tipo_cambio_multilateral.asp.
@@ -599,6 +610,8 @@ class Grupo:
     fn: Callable[[str | None], dict[str, list]]   # desde -> {indicador: puntos}
     refresco: bool = True                         # False = solo backfill (lo refresca otro script)
     notas: list[str] = field(default_factory=list)
+    # v2.72: guarda lo que no es una serie del catalogo (en la misma transaccion que las series).
+    guardar: Callable | None = None
 
 
 def _fred_simple(indicador_id: str, serie_id: str) -> Callable:
@@ -639,6 +652,188 @@ def _grupo_nominas(desde: str | None) -> dict[str, list]:
     return {"nominas_eeuu_prom3m": _solo_desde(promedio_3m_variacion(fred_serie("PAYEMS", desde_nivel)), desde)}
 
 
+# v2.71: DXY recalculado con la formula publica de ICE sobre la H.10 de la Fed (control del DXY de Yahoo).
+DXY_CONSTANTE = 50.14348112
+# serie de FRED (H.10) -> exponente de ICE. DEXUSEU y DEXUSUK vienen como USD por moneda (EURUSD,
+# GBPUSD), igual que en la formula de ICE: por eso llevan el exponente negativo.
+DXY_H10 = {"DEXUSEU": -0.576, "DEXJPUS": 0.136, "DEXUSUK": -0.119,
+           "DEXCAUS": 0.091, "DEXSDUS": 0.042, "DEXSZUS": 0.036}
+
+
+def dxy_formula(cotizaciones: dict[str, dict[str, float]]) -> list[tuple[str, float]]:
+    """`cotizaciones` = {serie FRED: {fecha: valor}} -> DXY de ICE, solo en las
+    fechas que tienen las 6 monedas (nada interpolado)."""
+    fechas = set.intersection(*(set(cotizaciones.get(s, {})) for s in DXY_H10))
+    out = []
+    for f in sorted(fechas):
+        v = DXY_CONSTANTE
+        for s, exp in DXY_H10.items():
+            v *= cotizaciones[s][f] ** exp
+        out.append((f, v))
+    return out
+
+
+def _grupo_dxy_h10(desde: str | None) -> dict[str, list]:
+    return {"dxy_h10": dxy_formula({s: dict(fred_serie(s, desde)) for s in DXY_H10})}
+
+
+def _grupo_tasas_ars(desde: str | None) -> dict[str, list]:
+    return {"tamar_tna": bcra_serie(BCRA_ID_TAMAR_TNA, desde),
+            "tamar_tea": bcra_serie(BCRA_ID_TAMAR_TEA, desde),
+            "badlar_tna": bcra_serie(BCRA_ID_BADLAR_TNA, desde),
+            "pases_terceros_1d_tna": bcra_serie(BCRA_ID_PASES_TERCEROS_1D, desde)}
+
+
+# ------------------------------------------------------------ v2.72: Fed, dolar y diferencial
+BIS_CBPOL_URL = "https://stats.bis.org/api/v2/data/dataflow/BIS/WS_CBPOL/1.0/D.{pais}"
+BIS_DESDE = "1990-01-01"
+COFER_URL = "https://api.imf.org/external/sdmx/2.1/data/IMF.STA,COFER/G001.AFXRA.CI_USD.SHRO_PT.Q"
+# Bancos centrales de las monedas del DXY que se bajan de BIS (el BCE va por FRED ECBDFR).
+BIS_PAISES = {"tasa_boj": "JP", "tasa_boe": "GB", "tasa_boc": "CA", "tasa_riksbank": "SE", "tasa_snb": "CH"}
+DIAS_EFFR_FEDWATCH = 5     # la EFFR de la rueda de CME, o la ultima de hasta 5 dias antes
+
+
+def bis_tasa(pais: str, desde: str | None) -> list[tuple[str, float]]:
+    """Tasa de politica de BIS (WS_CBPOL, diaria, dias corridos), solo datos."""
+    r = requests.get(BIS_CBPOL_URL.format(pais=pais), headers=_UA, timeout=120,
+                     params={"format": "csv", "detail": "dataonly", "startPeriod": desde or BIS_DESDE})
+    r.raise_for_status()
+    filas = csv.DictReader(io.StringIO(r.text))
+    out = [(f["TIME_PERIOD"], float(f["OBS_VALUE"])) for f in filas
+           if f.get("OBS_VALUE") not in (None, "", "NaN")]
+    if not out:
+        raise ValueError(f"BIS {pais}: la respuesta no trae datos")
+    return out
+
+
+def fed_tasa_politica(desde: str | None) -> list[tuple[str, float]]:
+    """Punto medio de la banda de la Fed (DFEDTARU/DFEDTARL, desde 2008-12-16) y,
+    antes, la meta unica (DFEDTAR). Mismo criterio que BIS para EE.UU."""
+    techo, piso = dict(fred_serie("DFEDTARU", desde)), dict(fred_serie("DFEDTARL", desde))
+    medio = {f: (techo[f] + piso[f]) / 2 for f in techo if f in piso}
+    inicio_banda = min(medio) if medio else "9999"
+    meta = {f: v for f, v in fred_serie("DFEDTAR", desde) if f < inicio_banda} if (not desde or desde < "2008-12-16") else {}
+    return sorted((meta | medio).items())
+
+
+def cofer_usd(desde: str | None) -> list[tuple[str, float]]:
+    """Participacion del USD en las reservas asignadas del mundo (FMI COFER),
+    trimestral; fecha = 1ro del trimestre (como las trimestrales de FRED)."""
+    from xml.etree import ElementTree as ET
+    r = requests.get(COFER_URL, headers=_UA, timeout=90, params={"startPeriod": "1999-Q1"})
+    r.raise_for_status()
+    out = []
+    for o in ET.fromstring(r.content).iter():
+        if o.tag.endswith("Obs") and o.attrib.get("OBS_VALUE") not in (None, "", "NaN"):
+            anio, q = o.attrib["TIME_PERIOD"].split("-Q")
+            out.append((f"{anio}-{(int(q) - 1) * 3 + 1:02d}-01", float(o.attrib["OBS_VALUE"])))
+    if not out:
+        raise ValueError("COFER: la respuesta no trae datos")
+    return _solo_desde(sorted(out), desde)
+
+
+def ediciones_dot_plot(obs: list[dict], ediciones: list[str]) -> dict[str, list]:
+    """ALFRED FEDTARMD -> por edicion del SEP (fecha de la edicion): la mediana
+    del fed funds para fin del anio de la edicion y para el anio siguiente. Una
+    observacion vale en la edicion E si realtime_start <= E <= realtime_end; un
+    '.' es «sin dato» (nada interpolado)."""
+    fin_anio, anio_sig = [], []
+    for e in ediciones:
+        por_anio = {o["date"][:4]: float(o["value"]) for o in obs
+                    if o["realtime_start"] <= e <= o["realtime_end"] and o["value"] not in (".", "")}
+        anio = e[:4]
+        if anio in por_anio:
+            fin_anio.append((e, por_anio[anio]))
+        if str(int(anio) + 1) in por_anio:
+            anio_sig.append((e, por_anio[str(int(anio) + 1)]))
+    return {"fed_dot_fin_anio": fin_anio, "fed_dot_anio_sig": anio_sig}
+
+
+def _grupo_dot_plot(desde: str | None) -> dict[str, list]:
+    ediciones = _fred_json("series/vintagedates", series_id="FEDTARMD")["vintage_dates"]
+    obs = _fred_json("series/observations", series_id="FEDTARMD", realtime_start=ediciones[0],
+                     realtime_end="9999-12-31")["observations"]
+    return {k: _solo_desde(v, desde) for k, v in ediciones_dot_plot(obs, ediciones).items()}
+
+
+def _grupo_core_pce(desde: str | None) -> dict[str, list]:
+    return {"core_pce_ia": _solo_desde(_a_mensual_iso(variacion_interanual_mensual(
+        fred_serie("PCEPILFE", _desde_menos_un_anio(desde)))), desde)}
+
+
+def _grupo_tasas_resto(desde: str | None) -> dict[str, list]:
+    out = {"tasa_bce": fred_serie("ECBDFR", desde), "fed_tasa_politica": fed_tasa_politica(desde)}
+    for ind, pais in BIS_PAISES.items():
+        out[ind] = bis_tasa(pais, desde)
+    return out
+
+
+def _valor_a_fecha(serie: list[tuple[str, float]], fecha: str, dias: int) -> float | None:
+    """El valor de `fecha` o el ultimo de hasta `dias` antes (nunca uno posterior)."""
+    limite = (date.fromisoformat(fecha) - timedelta(days=dias)).isoformat()
+    previos = [v for f, v in serie if limite <= f <= fecha]
+    return previos[-1] if previos else None
+
+
+def _grupo_fedwatch(desde: str | None) -> dict[str, list]:
+    """FedWatch de las reuniones de los proximos 6 meses con los precios de
+    liquidacion de CME de la ultima rueda (CME no deja consultar ruedas viejas:
+    la historia se arma dia a dia). La EFFR y la banda son las de FRED a la
+    fecha de la rueda."""
+    import fedwatch as fw
+    from cme_fedwatch.api import fetch_settlements
+    raw = fetch_settlements()
+    rueda = datetime.strptime(raw["tradeDate"], "%m/%d/%Y").date()
+    settle = {}
+    for s in raw["settlements"]:
+        try:
+            settle[s["month"]] = float(s["settle"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    desde_fred = (rueda - timedelta(days=15)).isoformat()
+    effr = _valor_a_fecha(fred_serie("EFFR", desde_fred), rueda.isoformat(), DIAS_EFFR_FEDWATCH)
+    piso = _valor_a_fecha(fred_serie("DFEDTARL", desde_fred), rueda.isoformat(), DIAS_EFFR_FEDWATCH)
+    if effr is None or piso is None:
+        raise ValueError(f"sin EFFR o banda de FRED para la rueda {rueda}")
+    cal, origen_cal = fw.calendario_fomc()
+    reuniones = [r["fecha"] for r in cal if rueda < r["fecha"] <= fw.sumar_meses(rueda, 6)]
+    filas = fw.cadena(settle, reuniones, effr, piso)
+    if len(filas) != len(reuniones):
+        raise ValueError(f"faltan futuros de CME para {reuniones[len(filas)].isoformat()}")
+    meta = {"fecha_dato": rueda.isoformat(), "effr": effr, "target_low": piso, "calendario": origen_cal,
+            "reporte_cme": raw.get("reportType")}
+    subas = fw.subas_esperadas(filas, effr)
+    return {"fed_subas_6m": [(rueda.isoformat(), subas)] if subas is not None else [],
+            "fedwatch_reuniones": [f | meta for f in filas]}
+
+
+def guardar_fedwatch(con, series: dict) -> str:
+    """Una fila por (rueda, reunion) en fedwatch_reuniones. Una rueda ya
+    guardada se actualiza solo si cambio (p. ej. un reporte preliminar que
+    pasa a final); las ruedas anteriores no se tocan."""
+    nuevas = actualizadas = 0
+    for f in series.get("fedwatch_reuniones", []):
+        valores = (f["contrato"], f["tasa_previa"], f["origen_previa"], f["tasa_implicita_post"], f["origen_post"],
+                   f["movimientos"], f["prob_baja"], f["prob_sin_cambio"], f["prob_suba"],
+                   json.dumps(f["probabilidades"], ensure_ascii=False), f["mas_probable"], f["effr"],
+                   f["target_low"], f["calendario"], f["reporte_cme"])
+        cols = ("contrato, tasa_previa, origen_previa, tasa_implicita_post, origen_post, movimientos, prob_baja, "
+                "prob_sin_cambio, prob_suba, probabilidades_json, mas_probable, effr, target_low, calendario, "
+                "reporte_cme")
+        actual = con.execute(f"SELECT {cols} FROM fedwatch_reuniones WHERE fecha_dato = ? AND reunion = ?;",
+                             (f["fecha_dato"], f["reunion"])).fetchone()
+        if actual is None:
+            con.execute(f"INSERT INTO fedwatch_reuniones (fecha_dato, reunion, {cols}) VALUES "
+                        f"(?, ?, {', '.join('?' * len(valores))});", (f["fecha_dato"], f["reunion"]) + valores)
+            nuevas += 1
+        elif tuple(actual) != valores:
+            asignar = ", ".join(f"{c.strip()} = ?" for c in cols.split(","))
+            con.execute(f"UPDATE fedwatch_reuniones SET {asignar}, actualizado_en = CURRENT_TIMESTAMP "
+                        "WHERE fecha_dato = ? AND reunion = ?;", valores + (f["fecha_dato"], f["reunion"]))
+            actualizadas += 1
+    return f"fedwatch_reuniones: {nuevas} nuevas, {actualizadas} actualizadas"
+
+
 def _grupo_bcra(desde: str | None) -> dict[str, list]:
     return {"reservas_bcra": bcra_serie(BCRA_ID_RESERVAS, desde),
             "compras_bcra": bcra_serie(BCRA_ID_COMPRAS, desde)}
@@ -662,6 +857,9 @@ GRUPOS = [
     Grupo("BCRA encajes en USD", 1, ["encajes_usd_bcra"],
           lambda desde: {"encajes_usd_bcra": bcra_serie(BCRA_ID_ENCAJES_USD, desde)}),
     Grupo("BCRA ITCRM (Excel)", 1, ["itcrm"], lambda desde: {"itcrm": itcrm_serie(desde)}),
+    # Brechas cambiarias (v2.69): el oficial minorista para la brecha minorista/MEP (derivado).
+    Grupo("BCRA tipo de cambio minorista", 1, ["usd_oficial_minorista"],
+          lambda desde: {"usd_oficial_minorista": bcra_serie(BCRA_ID_TC_MINORISTA, desde)}),
     # CER (v2.49, 2026-10-14): tarjeta + insumo de la TIR real de los bonos CER (tir_bonos.py).
     Grupo("BCRA CER", 1, ["cer"], lambda desde: {"cer": bcra_serie(BCRA_ID_CER, desde)}),
     # Tasas de plazo fijo (paso 7b, 2026-10-29): las usa la demo para el interes de sus PF.
@@ -730,6 +928,27 @@ GRUPOS = [
     Grupo("Sec. Finanzas deuda externa (% del total)", 3, ["deuda_externa_pct"],
           lambda desde: {"deuda_externa_pct": _solo_desde(_deuda_externa(), desde)}),
     Grupo("FRED BAA10Y", 3, ["baa_spread"], _fred_simple("baa_spread", "BAA10Y")),
+    # --- v2.71 (2026-12-04): VIX, DXY y tasas en pesos (reglas 1 y 2 del cuaderno).
+    Grupo("FRED VIXCLS", 1, ["vix"], _fred_simple("vix", "VIXCLS")),
+    Grupo("yfinance DX-Y.NYB", 1, ["dxy"], lambda desde: {"dxy": list(yf_cierres("DX-Y.NYB", desde).items())}),
+    Grupo("FRED H.10 -> DXY recalculado (control)", 1, ["dxy_h10"], _grupo_dxy_h10),
+    Grupo("BCRA TAMAR, BADLAR y pases entre terceros", 1,
+          ["tamar_tna", "tamar_tea", "badlar_tna", "pases_terceros_1d_tna"], _grupo_tasas_ars),
+    # Sin publicacion desde el 10-07-2025: solo backfill de su historia (el refresco no la pide).
+    Grupo("BCRA tasa de politica monetaria (historica)", 1, ["tasa_politica_bcra"],
+          lambda desde: {"tasa_politica_bcra": bcra_serie(BCRA_ID_POLITICA, desde)}, refresco=False),
+    # --- v2.72 (2026-12-04): trayectoria esperada de la Fed y diferencial de tasas (Comite 004, punto 3).
+    Grupo("FRED DGS2", 1, ["ust_2y"], _fred_simple("ust_2y", "DGS2")),
+    Grupo("FRED DTB6", 1, ["tbill_6m"], _fred_simple("tbill_6m", "DTB6")),
+    Grupo("FRED DGS1", 1, ["ust_1y"], _fred_simple("ust_1y", "DGS1")),
+    Grupo("ALFRED FEDTARMD -> dot plot por edicion", 1, ["fed_dot_fin_anio", "fed_dot_anio_sig"], _grupo_dot_plot),
+    Grupo("FRED FEDTARMDLR", 1, ["fed_dot_largo_plazo"], _fred_simple("fed_dot_largo_plazo", "FEDTARMDLR")),
+    Grupo("FRED PCEPILFE -> core PCE i.a.", 1, ["core_pce_ia"], _grupo_core_pce),
+    Grupo("Tasas de politica: Fed y BCE (FRED) + BoJ, BoE, BoC, Riksbank y SNB (BIS)", 1,
+          ["fed_tasa_politica", "tasa_bce", *BIS_PAISES], _grupo_tasas_resto),
+    Grupo("FMI COFER: USD en las reservas", 1, ["usd_reservas_pct"], lambda desde: {"usd_reservas_pct": cofer_usd(desde)}),
+    Grupo("yfinance BTC-USD", 1, ["bitcoin"], lambda desde: {"bitcoin": list(yf_cierres("BTC-USD", desde).items())}),
+    Grupo("CME FedWatch 6 meses", 1, ["fed_subas_6m"], _grupo_fedwatch, guardar=guardar_fedwatch),
 ]
 
 
@@ -872,6 +1091,8 @@ def ejecutar(db_path: Path, tanda: int | None, backfill: bool, indicador: str | 
                           f"ultima fecha {r['ultima_fecha']}")
                     for c in r["cambios"]:
                         print(f"      revisado {c['fecha']}: {c['antes']} -> {c['despues']}")
+                if g.guardar:
+                    print(f"  {g.guardar(con, series)}")
                 con.execute("COMMIT;")
             except Exception as e:
                 con.execute("ROLLBACK;")
@@ -898,6 +1119,15 @@ def ejecutar(db_path: Path, tanda: int | None, backfill: bool, indicador: str | 
             podados = cm.podar(con)
             if podados:
                 print(f"  indicadores_cargas: {podados} intentos de mas de {cm.RETENCION_DIAS} dias borrados")
+            # v2.73: nivel del sistema de alerta temprana (KLR) de hoy. Un fallo aca no frena el refresco.
+            print("=== Alerta temprana (KLR): nivel del dia ===")
+            con.execute("BEGIN;")
+            try:
+                print(f"  {alerta_klr.guardar_dia(con)}")
+                con.execute("COMMIT;")
+            except Exception as e:
+                con.execute("ROLLBACK;")
+                print(f"  FALLO (rollback, el refresco sigue): {type(e).__name__}: {e}"[:300])
 
         ok = con.execute("PRAGMA quick_check;").fetchone()[0]
         if ok != "ok":
@@ -919,7 +1149,10 @@ def main() -> None:
     ap.add_argument("--tanda", type=int)
     ap.add_argument("--backfill", action="store_true")
     ap.add_argument("--indicador")
+    ap.add_argument("--ensayo", action="store_true", help="se niega a correr sobre la base real")
     a = ap.parse_args()
+    if a.ensayo:
+        configuracion.exigir_copia(a.db)
     resumen = ejecutar(a.db, a.tanda, a.backfill, a.indicador)
     errores = [r for r in resumen if r.get("error")]
     print(f"\n{len(resumen)} indicadores procesados, {len(errores)} con error.")

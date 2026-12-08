@@ -56,9 +56,9 @@ Historial (Epica 21): cada `upsert_benchmark` tambien escribe la serie en
 `macro_historico` si la clave esta mapeada en `indicadores_catalogo`
 (`clave_benchmark`) -- ver indicadores_macro.upsert_serie.
 """
+import argparse
 import io
 import json
-import math
 import shutil
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -71,6 +71,7 @@ import cargas_macro as cm
 import indicadores_macro as im
 from backup_sqlite import backup_consistente
 import configuracion
+import fedwatch
 
 # En el contenedor pwos-api, database/pwos.db es el bind mount a V: y
 # tiene datos. En la PC del usuario es un stub de 0 bytes (base real en
@@ -409,44 +410,23 @@ def _rango(lower_bps: int) -> str:
 
 def probabilidades_proxima_reunion(settle_map: dict[str, float], reunion: date, tasa_vigente: float,
                                    target_low_pct: float) -> dict | None:
-    """Probabilidades de la PROXIMA reunion FOMC con la metodologia de CME
-    FedWatch, a partir del futuro de fondos federales (30 dias) del mes de
-    la reunion (implicita = 100 - precio = promedio del mes).
-
-    Arreglo 2026-09-30 (bug A de la Epica 21): la libreria cme-fedwatch
-    toma como tasa "previa" el futuro del mes ANTERIOR. Si ese mes tuvo su
-    propia reunion (la del 16-09-2026), su precio es un PROMEDIO de la tasa
-    de antes y de despues -- subestima la tasa vigente y obliga a una tasa
-    posterior absurda (daba 4,50-5,00 % con la Fed en 3,75-4,00 %). Para la
-    PROXIMA reunion la tasa previa es la vigente hoy (EFFR), que es como
-    encadena CME. `settle_map` = {'OCT 26': 96.11, ...}."""
-    import calendar
-    clave = reunion.strftime("%b %y").upper()
-    if clave not in settle_map:
+    """Probabilidades de la PROXIMA reunion FOMC (metodologia de CME FedWatch).
+    Desde la v2.72 (2026-12-04) es la primera fila de fedwatch.cadena: la misma
+    cuenta que el FedWatch de 6 meses. Historia: arreglo del 30-09 (bug A: la
+    libreria tomaba como tasa previa el futuro del mes anterior, que promediaba
+    la reunion del 16-09; la previa es la EFFR vigente) y correccion del 04-12
+    (la decision rige desde el dia SIGUIENTE a la reunion: el dia de la reunion
+    va con la tasa previa). `settle_map` = {'OCT 26': 96.11, ...}."""
+    filas = fedwatch.cadena(settle_map, [reunion], tasa_vigente, target_low_pct)
+    if not filas:
         return None
-    implicita = 100.0 - settle_map[clave]
-    dias_mes = calendar.monthrange(reunion.year, reunion.month)[1]
-    n_post = dias_mes - reunion.day + 1
-    siguiente = date(reunion.year + reunion.month // 12, reunion.month % 12 + 1, 1).strftime("%b %y").upper()
-    if n_post <= 3 and siguiente in settle_map:
-        # Reunion a fin de mes: el mes siguiente entero refleja la tasa nueva.
-        post = 100.0 - settle_map[siguiente]
-    else:
-        post = (implicita * dias_mes - tasa_vigente * (reunion.day - 1)) / n_post
-    movimientos = (post - tasa_vigente) / 0.25
-    piso = math.floor(movimientos)
-    p_arriba = min(1.0, max(0.0, movimientos - piso))
+    f = filas[0]
     base = round(target_low_pct * 100)
-    probs = {}
-    for k, p in ((piso, 1.0 - p_arriba), (piso + 1, p_arriba)):
-        if p > 0.001:
-            probs[_rango(base + 25 * k)] = round(p * 100, 1)
-    mas_probable = max(probs, key=probs.get)
-    k_top = (piso if mas_probable == _rango(base + 25 * piso) else piso + 1)
+    k_top = round((float(f["mas_probable"].split("%")[0]) * 100 - base) / 25)
     return {
-        "probabilidades": probs,
+        "probabilidades": f["probabilidades"],
         "target_actual": _rango(base),
-        "tasa_implicita_post": round(post, 3),
+        "tasa_implicita_post": round(f["tasa_implicita_post"], 3),
         "sesgo": "sin cambios" if k_top == 0 else ("suba" if k_top > 0 else "recorte"),
     }
 
@@ -499,10 +479,17 @@ def obtener_fed() -> dict | None:
     }
 
     # Proxima reunion FOMC + (best-effort) distribucion de probabilidad.
+    # v2.72: calendario oficial de la Fed (respaldo: la lista de cme-fedwatch).
     try:
-        from cme_fedwatch.fomc import get_upcoming_meetings
-        prox = get_upcoming_meetings(corte)
-        detalle["prox_reunion_fomc"] = prox[0].isoformat() if prox else None
+        cal, origen_cal = fedwatch.calendario_fomc()
+        desde_cal = corte or date.today()
+        prox = [r for r in cal if r["fecha"] >= desde_cal]
+        detalle["prox_reunion_fomc"] = prox[0]["fecha"].isoformat() if prox else None
+        detalle["calendario_fomc"] = origen_cal
+        # Proyecciones (SEP, dot plot): None = la Fed todavia no las marco en el calendario de ese anio.
+        detalle["prox_reunion_con_sep"] = prox[0]["sep"] if prox else None
+        con_sep = [r["fecha"].isoformat() for r in prox if r["sep"]]
+        detalle["prox_sep_fomc"] = con_sep[0] if con_sep else None
     except Exception:
         detalle["prox_reunion_fomc"] = None
 
@@ -727,4 +714,10 @@ def listar_macro_historico(con, clave: str, desde: str | None = None, hasta: str
 
 
 if __name__ == "__main__":
-    cargar()
+    # --db y --ensayo desde el 2026-12-04: antes no habia argumentos y un `--db COPIA` se ignoraba
+    # en silencio y escribia en la base real (incidente del 04-12).
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db", type=Path, default=DB_PATH)
+    ap.add_argument("--ensayo", action="store_true", help="se niega a correr sobre la base real")
+    a = ap.parse_args()
+    cargar(configuracion.exigir_copia(a.db) if a.ensayo else a.db)

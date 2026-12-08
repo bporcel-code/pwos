@@ -576,7 +576,8 @@ TABLES = [
             reflexion_final     TEXT,
             fecha_reflexion     DATE,
             creado_en           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            actualizado_en      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            actualizado_en      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            proxima_revision    DATE
         );
         """,
         "v2.20 (2026-09-12): bitacora de metas/tesis de "
@@ -585,7 +586,11 @@ TABLES = [
         "campos que `tesis_bonos`/`tesis_acciones` pero SIN columna "
         "`ticker`: no hay nocion de micro aca, esa granularidad ya la "
         "cubren las otras 2 bitacoras. Logica compartida en "
-        "tesis_bitacora.py, wrapper en tesis_cartera.py.",
+        "tesis_bitacora.py, wrapper en tesis_cartera.py. "
+        "v2.74 (2026-12-08, migrar_v274_proxima_revision.py): `proxima_revision` -- fecha de la "
+        "proxima revision de la tesis (la tarjeta la marca cuando ya paso); exclusiva de esta tabla, "
+        "manejada en tesis_cartera.py (no en tesis_bitacora.py). Sus alarmas sobre la cartera son "
+        "umbrales `cartera_*` de tesis_umbrales (alarmas_cartera.py).",
     ),
     (
         "tesis_acciones",
@@ -1287,7 +1292,7 @@ TABLES = [
             intento_en          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             origen              TEXT NOT NULL CHECK (origen IN ('macro', 'benchmarks', 'economia_real', 'zpindex',
                                                                 'puesta_al_dia', 'backfill', 'manual', 'inmobiliario',
-                                                                'clases_activo')),
+                                                                'clases_activo', 'flujos_dolares')),
             ok                  INTEGER NOT NULL CHECK (ok IN (0, 1)),
             error               TEXT,
             filas_nuevas        INTEGER NOT NULL DEFAULT 0,
@@ -1307,7 +1312,9 @@ TABLES = [
         "v2.60 (2026-11-20, migrar_v260_cierres_inmobiliarios.py): + origen 'inmobiliario' "
         "(cargar_inmobiliario_cierre.py: Escribanos CABA y UCEMA M2 Real). "
         "v2.61 (2026-11-21, migrar_v261_series_clases_activo.py): + origen 'clases_activo' "
-        "(cargar_series_clases_activo.py: insumos de las series mensuales por clase de activo).",
+        "(cargar_series_clases_activo.py: insumos de las series mensuales por clase de activo). "
+        "v2.70 (2026-11-26, migrar_v270_flujos_dolares.py): + origen 'flujos_dolares' "
+        "(cargar_flujos_dolares.py: balance cambiario del BCRA e intercambio comercial del INDEC).",
     ),
     (
         "calendario_publicaciones",
@@ -1325,6 +1332,86 @@ TABLES = [
         "v2.52 (2026-11-06): fechas oficiales de publicacion por indicador (por ahora solo FRED, se cargan en "
         "cada refresco de cargar_indicadores_macro.py; las futuras se reemplazan, las pasadas quedan). "
         "`periodo` NULL cuando la fuente no lo dice (FRED publica por release).",
+    ),
+    (
+        "fedwatch_reuniones",
+        """
+        CREATE TABLE fedwatch_reuniones (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            fecha_dato          DATE NOT NULL,
+            reunion             DATE NOT NULL,
+            contrato            TEXT NOT NULL,
+            tasa_previa         REAL NOT NULL,
+            origen_previa       TEXT NOT NULL,
+            tasa_implicita_post REAL NOT NULL,
+            origen_post         TEXT NOT NULL,
+            movimientos         REAL NOT NULL,
+            prob_baja           REAL NOT NULL,
+            prob_sin_cambio     REAL NOT NULL,
+            prob_suba           REAL NOT NULL,
+            probabilidades_json TEXT NOT NULL,
+            mas_probable        TEXT NOT NULL,
+            effr                REAL NOT NULL,
+            target_low          REAL NOT NULL,
+            calendario          TEXT NOT NULL CHECK (calendario IN ('oficial', 'respaldo')),
+            reporte_cme         TEXT,
+            creado_en           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            actualizado_en      TIMESTAMP,
+            UNIQUE (fecha_dato, reunion)
+        );
+        """,
+        "v2.72 (2026-12-04, migrar_v272_fed_dolar.py): FedWatch propio (fedwatch.py) de las reuniones del FOMC "
+        "de los proximos 6 meses, una fila por rueda de CME (`fecha_dato` = tradeDate de los precios de "
+        "liquidacion) y reunion. Probabilidades (%) contra el rango objetivo vigente; `movimientos` = escalones "
+        "de 25 pb esperados en esa reunion; `effr` y `target_low` de FRED a la fecha de la rueda; `calendario` "
+        "= oficial de la Fed o respaldo (cme-fedwatch). La historia se arma dia a dia (CME no deja consultar "
+        "ruedas viejas): una rueda ya guardada solo se actualiza si cambio (reporte preliminar -> final).",
+    ),
+    (
+        "klr_testigos",
+        """
+        CREATE TABLE klr_testigos (
+            indicador_id      TEXT PRIMARY KEY REFERENCES indicadores_catalogo (id),
+            familia           TEXT NOT NULL CHECK (familia IN ('D', 'P')),
+            umbral            REAL NOT NULL,
+            direccion         TEXT NOT NULL CHECK (direccion IN ('mayor_igual', 'menor_igual')),
+            transformacion    TEXT NOT NULL DEFAULT 'nivel' CHECK (transformacion IN ('nivel', 'cambio_3p')),
+            ruido_senal       REAL,
+            cuenta_para_nivel INTEGER NOT NULL DEFAULT 1 CHECK (cuenta_para_nivel IN (0, 1)),
+            rezago_dias       INTEGER NOT NULL CHECK (rezago_dias >= 0),
+            orden             INTEGER NOT NULL,
+            activo            INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0, 1)),
+            vigente_desde     DATE NOT NULL,
+            nota              TEXT,
+            actualizado_en    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        """,
+        "v2.73 (2026-12-05, migrar_v273_alerta_klr.py): configuracion del sistema de alerta temprana de la deuda "
+        "(metodo KLR, Comite 004 punto 6, D-013): los testigos con su familia (D = dolares, P = precios), umbral "
+        "KLR y direccion (el testigo se prende con valor >= o <= umbral), `transformacion` (nivel = el valor; "
+        "cambio_3p = valor del periodo - valor de 3 periodos antes, por periodo), ruido/senal, si cuenta para el nivel "
+        "(el ITCRM, cronico, se muestra pero no cuenta) y `rezago_dias` (dias desde el fin del periodo hasta que "
+        "se publica: solo para reconstruir la historia). Aparte de los umbrales del semaforo; se recalibra aca, "
+        "no en el codigo (alerta_klr.py).",
+    ),
+    (
+        "klr_nivel_diario",
+        """
+        CREATE TABLE klr_nivel_diario (
+            fecha          DATE PRIMARY KEY CHECK (fecha GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+            nivel_base     INTEGER NOT NULL CHECK (nivel_base BETWEEN 0 AND 2),
+            nivel          INTEGER NOT NULL CHECK (nivel BETWEEN 0 AND 3),
+            testigos_json  TEXT NOT NULL,
+            origen         TEXT NOT NULL CHECK (origen IN ('diario', 'reconstruido')),
+            creado_en      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            actualizado_en TIMESTAMP
+        );
+        """,
+        "v2.73 (2026-12-05): nivel del sistema de alerta temprana de cada dia (alerta_klr.py). `nivel_base` = 0 "
+        "a 2 por los testigos prendidos que cuentan; `nivel` = 3 si ademas los cierres de los dos meses "
+        "calendario anteriores fueron Nivel 2. `diario` lo escribe el refresco macro (solo el dia de hoy; nunca "
+        "otro); `reconstruido` = historia desde 2008 con los datos ya revisados y el rezago de publicacion de "
+        "`klr_testigos` (reconstruir_klr.py; nunca pisa una fila diaria).",
     ),
     (
         "bitacora_cartera",
@@ -1385,7 +1472,8 @@ TABLES = [
             entidad         TEXT NOT NULL,
             concepto        TEXT NOT NULL CHECK (concepto IN ('comision', 'derecho_mercado')),
             perfil          TEXT NOT NULL CHECK (perfil IN ('general', 'con_asesor', 'acordado', 'mercado')),
-            categoria       TEXT NOT NULL CHECK (categoria IN ('renta_variable', 'titulo_publico', 'on', 'letra')),
+            categoria       TEXT NOT NULL CHECK (categoria IN ('renta_variable', 'titulo_publico', 'on', 'letra',
+                                                               'caucion_colocadora')),
             moneda          TEXT NOT NULL DEFAULT '*' CHECK (moneda IN ('*', 'ARS', 'USD')),
             operacion       TEXT NOT NULL DEFAULT 'secundario' CHECK (operacion IN ('secundario', 'licitacion', 'mep')),
             pct             REAL CHECK (pct >= 0),
@@ -1415,7 +1503,9 @@ TABLES = [
         "`tna` = comision anual prorrateada por plazo (letras). `iva` = 1 si el concepto lleva IVA (0 = exento: "
         "titulos publicos, ONs, letras). Vigencia acotada a lo que muestran las fuentes: un hueco entre dos "
         "versiones queda sin fila ('sin tarifario de la fecha', no se rellena). `fuente_archivo` = la copia "
-        "fechada en privado/tarifarios/. Carga: cargar_aranceles_broker_*.py.",
+        "fechada en privado/tarifarios/. Carga: cargar_aranceles_broker_*.py. 'caucion_colocadora' (v2.67): "
+        "arancel de colocar en caucion, como `tna` (equivalente anual del prorrateo que publica cada broker; "
+        "BYMA: derecho prorrateado a 90 dias); lo usa liquidez_usd.py para la tasa neta.",
     ),
     (
         "costos_operacion",
@@ -1449,6 +1539,93 @@ TABLES = [
         "archivo y fila / numero de operacion. No reemplaza `operaciones_activos.comision` (historico, sin "
         "desglose ni moneda). `operacion` (v2.66): 'secundario' o 'licitacion' (suscripcion primaria: otra "
         "tarifa en `aranceles_broker`).",
+    ),
+    (
+        "liquidez_usd_tasas",
+        """
+        CREATE TABLE liquidez_usd_tasas (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            fecha         DATE NOT NULL CHECK (fecha GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+            tipo          TEXT NOT NULL CHECK (tipo IN ('caucion', 'money_market', 'plazo_fijo')),
+            instrumento   TEXT NOT NULL,
+            plazo_dias    INTEGER CHECK (plazo_dias IS NULL OR plazo_dias >= 0),
+            tna           REAL,
+            vcp           REAL CHECK (vcp IS NULL OR vcp > 0),
+            patrimonio    REAL CHECK (patrimonio IS NULL OR patrimonio >= 0),
+            rend_mes_pct  REAL,
+            fuente        TEXT NOT NULL CHECK (fuente IN ('rava', 'argentinadatos', 'ppi', 'bcra', 'manual')),
+            origen        TEXT NOT NULL CHECK (origen IN ('automatico', 'manual')),
+            notas         TEXT,
+            cargado_en    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CHECK (tna IS NOT NULL OR vcp IS NOT NULL OR rend_mes_pct IS NOT NULL),
+            CHECK ((fuente = 'manual') = (origen = 'manual'))
+        );
+        """,
+        "v2.67 (2026-11-23, migrar_v267_liquidez_usd.py): alternativas de liquidez en dolares sin riesgo de "
+        "precio (ticket «Alternativas de liquidez en dolares»). Una fila por fecha del DATO x tipo x instrumento "
+        "x plazo x fuente (indice unico). caucion: `tna` de mercado de la caucion en dolares (Rava, ultimo "
+        "operado; instrumento 'CAUCION USD 7D', plazo 7). money_market: `vcp` y `patrimonio` (USD) de "
+        "argentinadatos y `rend_mes_pct` = rendimiento del ultimo mes que publica el supermercado de PPI (% sin "
+        "anualizar); instrumento = `fci_fichas.nombre_argentinadatos`. plazo_fijo: `tna` del promedio del sistema "
+        "(BCRA var. 1194, personas humanas; plazo NULL = no lo informa) o la de cada banco cargada a mano "
+        "(fuente/origen 'manual', instrumento = banco, con su fecha). `tna` en % anual (2.2 = 2,2 %). NULL = sin "
+        "dato: una recarga no pisa un valor con NULL. Logica en liquidez_usd.py.",
+    ),
+    (
+        "fci_fichas",
+        """
+        CREATE TABLE fci_fichas (
+            id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+            fondo                       TEXT NOT NULL,
+            clase                       TEXT NOT NULL,
+            sociedad_gerente            TEXT NOT NULL,
+            moneda                      TEXT NOT NULL DEFAULT 'USD' CHECK (moneda IN ('USD')),
+            nombre_argentinadatos       TEXT NOT NULL UNIQUE,
+            nombre_ppi                  TEXT UNIQUE,
+            honorarios_gerente_pct      REAL CHECK (honorarios_gerente_pct IS NULL OR honorarios_gerente_pct >= 0),
+            honorarios_depositaria_pct  REAL CHECK (honorarios_depositaria_pct IS NULL OR honorarios_depositaria_pct >= 0),
+            depositaria_iva             INTEGER CHECK (depositaria_iva IS NULL OR depositaria_iva IN (0, 1)),
+            comision_suscripcion_pct    REAL CHECK (comision_suscripcion_pct IS NULL OR comision_suscripcion_pct >= 0),
+            comision_rescate_pct        REAL CHECK (comision_rescate_pct IS NULL OR comision_rescate_pct >= 0),
+            plazo_rescate_dias          INTEGER CHECK (plazo_rescate_dias IS NULL OR plazo_rescate_dias >= 0),
+            invierte_en                 TEXT,
+            disponible_en               TEXT,
+            fecha_info                  DATE NOT NULL CHECK (fecha_info GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+            fuente_url                  TEXT,
+            fuente_archivo              TEXT,
+            notas                       TEXT,
+            creado_en                   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        """,
+        "v2.67 (2026-11-23, migrar_v267_liquidez_usd.py): los fondos money market en dolares que sigue PWOS, con "
+        "el mapa EXPLICITO de su nombre en cada fuente (argentinadatos, supermercado de PPI: no se deduce la "
+        "moneda ni el fondo por el nombre, ADR-013) y lo que dice su ficha oficial: honorarios anuales (gerente, "
+        "depositaria), comisiones, plazo de rescate en dias (0 = inmediato/T+0), en que invierte. NULL = sin dato "
+        "(la ficha no lo publica o no se pudo leer). `disponible_en` = en que broker se puede suscribir, con la "
+        "fuente de cada confirmacion. `fuente_archivo` = copia fechada con SHA-256 en privado/fichas_fci/. Carga: "
+        "cargar_fci_fichas_*.py (privado).",
+    ),
+    (
+        "precios_marcas",
+        """
+        CREATE TABLE precios_marcas (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            activo_id   INTEGER NOT NULL,
+            fecha       DATE NOT NULL CHECK (fecha GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+            marca       TEXT NOT NULL CHECK (marca IN ('copia_cierre_anterior', 'captura_dudosa', 'reemplazado')),
+            detalle     TEXT NOT NULL,
+            creado_en   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (activo_id) REFERENCES activos (id) ON DELETE RESTRICT,
+            UNIQUE (activo_id, fecha, marca)
+        );
+        """,
+        "v2.69 (2026-11-26, migrar_v269_brechas_cambiarias.py): marcas sobre un precio puntual que no se puede "
+        "corregir con una fuente confiable o que se reemplazo (ticket «Brechas cambiarias»): "
+        "'copia_cierre_anterior' = dia con rueda cuyo valor es el cierre de un dia anterior (la fuente no tiene "
+        "el bueno; no se inventa); 'captura_dudosa' = captura que se aparta del control sin reemplazo; "
+        "'reemplazado' = el valor original se cambio por otra fuente (el detalle dice cual y el valor anterior; "
+        "`precios.fuente` dice la nueva). Se ven en las series de las brechas cambiarias y en "
+        "GET /api/precios-marcas.",
     ),
 ]
 
@@ -1493,6 +1670,8 @@ INDICES = [
     "CREATE INDEX idx_gastos_propiedad_propiedad ON gastos_propiedad (propiedad_id);",
     "CREATE INDEX idx_indicadores_cargas_indicador ON indicadores_cargas (indicador_id, intento_en);",
     "CREATE INDEX idx_indicadores_cargas_intento ON indicadores_cargas (intento_en);",
+    # v2.67: un dato por fecha x tipo x instrumento x plazo x fuente (plazo NULL = la fuente no lo informa).
+    "CREATE UNIQUE INDEX idx_liquidez_usd_dato ON liquidez_usd_tasas (tipo, instrumento, COALESCE(plazo_dias, -1), fecha, fuente);",
 ]
 
 
