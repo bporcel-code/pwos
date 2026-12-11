@@ -2771,7 +2771,7 @@ function renderFichaTesis() {
   const campo = (c, etiqueta) => campoTexto(c, etiqueta, t[c], filasTexto(t[c]));
   document.getElementById("ficha-tesis").innerHTML = `
     <h3 class="acc-ficha-titulo">Tesis</h3>
-    ${etf ? `<p class="eventos-nota">La tesis de un ETF se carga desde su ficha del vault (cargar_tesis_etf.py) y se vuelve a cargar cada vez que la ficha cambia: lo que edites acá lo pisa la próxima carga.</p>` : ""}
+    ${etf ? `<p class="eventos-nota">La tesis de un ETF se carga desde su ficha de tesis y se vuelve a cargar cada vez que la ficha cambia: lo que edites acá lo pisa la próxima carga.</p>` : ""}
     ${etf ? campo("ventaja_competitiva", "Qué es y qué tiene adentro") : ""}
     ${campo("tendencia_secular", "Tendencia macro / secular")}
     ${campo("motivo", "Tesis en 2 frases")}
