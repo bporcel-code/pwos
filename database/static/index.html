@@ -1056,6 +1056,7 @@
       <div class="acc-ficha-cab" id="ficha-cab"></div>
       <div class="acc-ficha-cols">
         <div class="acc-ficha-col">
+          <div class="acc-ficha-bloque hidden" id="ficha-etf-izq"></div>
           <div class="acc-ficha-bloque" id="ficha-tesis"></div>
           <div class="acc-ficha-bloque" id="ficha-indicadores"></div>
           <div class="acc-ficha-bloque">
@@ -1137,6 +1138,180 @@
           <p class="eventos-nota" id="fundamentales-estado">Descarga de Yahoo (yfinance) a demanda, unos 2 minutos para toda la cartera. Cada dato lleva su fecha y fuente en la ficha.</p>
         </div>
       </div>
+    </section>
+
+    <!-- Ticket ETF, Fase 5 (2026-12-10): pantalla de los ETF. Valuacion por P/E
+         (no Graham), ratios entre ETF, riesgo mensual contra ACWI, mezclas y
+         exposicion consolidada del bloque. Todo sale de la base (solo GET). -->
+    <section class="panel acc-panel" id="panel-etf-rv">
+      <div class="panel-header">
+        <div>
+          <h2>ETF: valuación y ratios</h2>
+          <p class="rendimiento-subtitulo" id="etf-rv-subtitulo">Cargando...</p>
+        </div>
+        <button type="button" class="panel-toggle" data-panel="panel-etf-rv" aria-label="Contraer/expandir panel">▾</button>
+      </div>
+      <label class="etf-check"><input type="checkbox" id="etf-ver-referencias"> Mostrar también las referencias (sin tesis) y los ETF de la cartera</label>
+      <div class="eventos-wrap acc-tenencias-wrap">
+        <table class="eventos-tabla">
+          <thead>
+            <tr>
+              <th>ETF</th>
+              <th>Rol</th>
+              <th style="text-align:right" title="P/E de la lectura que usa el semáforo (misma base y, si se puede, misma fuente que el promedio)">P/E hoy</th>
+              <th style="text-align:right">Promedio 20 a</th>
+              <th style="text-align:right" title="P/E hoy / promedio de 20 años">% del prom.</th>
+              <th>Semáforo</th>
+              <th style="text-align:right" title="P/E hasta el que el semáforo sigue en verde (110 % del promedio)">Verde hasta</th>
+              <th style="text-align:right">Dividendo 12 m</th>
+              <th style="text-align:right" title="Crecimiento compuesto anual del dividendo por cuota, 5 años">Crec. div. 5 a</th>
+              <th style="text-align:right">Costo anual</th>
+              <th style="text-align:right">Patrimonio</th>
+            </tr>
+          </thead>
+          <tbody id="etf-rv-body"></tbody>
+        </table>
+      </div>
+      <p class="eventos-nota" id="etf-rv-nota"></p>
+
+      <h3 class="acc-ficha-titulo acc-screener-sep">Costo total de acceso por CEDEAR</h3>
+      <p class="rendimiento-subtitulo" id="etf-costo-subtitulo">Cargando...</p>
+      <div class="acc-editor etf-costo-form">
+        <label>Monto de la compra (USD) <input type="number" id="etf-costo-monto" min="1" step="100" value="1000"></label>
+        <button type="button" class="rebalanceo-guardar" id="etf-costo-btn">Recalcular</button>
+        <span class="acc-ficha-estado" id="etf-costo-estado"></span>
+      </div>
+      <div class="eventos-wrap acc-tabla-scroll">
+        <table class="eventos-tabla">
+          <thead>
+            <tr>
+              <th>CEDEAR</th>
+              <th title="La ruta con la entrada total más baja: en pesos o en la especie D (dólares MEP)">Ruta</th>
+              <th style="text-align:right" title="Diferencia entre puntas sobre el precio medio; se paga la mitad al comprar y la otra mitad al vender">Spread</th>
+              <th style="text-align:right" title="Cuánto más caro está el CEDEAR que el ETF en Nueva York, al dólar cable. Solo se pierde si al vender es menor">Prima</th>
+              <th style="text-align:right" title="Arancel + derechos de mercado, con IVA, de un lado">Comisión</th>
+              <th style="text-align:right" title="Mitad del spread + prima + comisión">Entrada total</th>
+              <th style="text-align:right">En USD</th>
+              <th style="text-align:right" title="Lo que se pierde seguro al entrar y salir: 2 × (mitad del spread + comisión)">Ida y vuelta</th>
+              <th style="text-align:right">Costo anual</th>
+              <th style="text-align:right" title="Volumen promedio por día en el registro de liquidez (pesos + D)">Volumen/día</th>
+            </tr>
+          </thead>
+          <tbody id="etf-costo-body"></tbody>
+        </table>
+      </div>
+      <p class="eventos-nota" id="etf-costo-nota"></p>
+
+      <h3 class="acc-ficha-titulo acc-screener-sep">Ratios de valuación entre ETF</h3>
+      <p class="rendimiento-subtitulo" id="etf-ratios-subtitulo"></p>
+      <div class="eventos-wrap">
+        <table class="eventos-tabla">
+          <thead>
+            <tr>
+              <th>Cociente de P/E</th>
+              <th style="text-align:right">Hoy</th>
+              <th style="text-align:right">Prom. 10 a</th>
+              <th style="text-align:right">Prom. 20 a</th>
+              <th style="text-align:right" title="Desvío estándar de 20 años">σ 20 a</th>
+              <th style="text-align:right" title="Desvíos contra el promedio de 20 años">z 20 a</th>
+              <th style="text-align:right" title="Desvíos contra el promedio de 10 años">z 10 a</th>
+              <th style="text-align:right" title="% de los meses de 20 años con el cociente más bajo que hoy">Percentil 20 a</th>
+              <th>Descuento 20 a / 10 a</th>
+              <th>Semáforo</th>
+            </tr>
+          </thead>
+          <tbody id="etf-ratios-body"></tbody>
+        </table>
+      </div>
+      <svg id="etf-ratio-chart" class="frontera-chart" viewBox="0 0 1100 320" role="img" aria-label="Cociente de P/E elegido, mes a mes, con sus promedios de 10 y 20 años"></svg>
+      <div class="etf-tooltip hidden" id="etf-ratio-tooltip"></div>
+      <p class="eventos-nota" id="etf-ratios-nota"></p>
+    </section>
+
+    <section class="panel acc-panel" id="panel-riesgo-etf">
+      <div class="panel-header">
+        <div>
+          <h2>Riesgo de los ETF contra ACWI</h2>
+          <p class="rendimiento-subtitulo" id="riesgo-etf-subtitulo">Cargando...</p>
+        </div>
+        <button type="button" class="panel-toggle" data-panel="panel-riesgo-etf" aria-label="Contraer/expandir panel">▾</button>
+      </div>
+      <label class="etf-check"><input type="checkbox" id="riesgo-etf-cartera"> Sumar las acciones y CEDEARs de la cartera</label>
+      <div class="eventos-wrap acc-tabla-scroll">
+        <table class="eventos-tabla etf-tabla-riesgo">
+          <thead id="riesgo-etf-head"></thead>
+          <tbody id="riesgo-etf-body"></tbody>
+        </table>
+      </div>
+      <p class="eventos-nota" id="riesgo-etf-nota"></p>
+
+      <div class="acc-riesgo-cols">
+        <div class="acc-riesgo-izq">
+          <div class="acc-conc-titulo">Matriz de correlación (retornos mensuales en USD)</div>
+          <div id="riesgo-etf-matriz"></div>
+          <p class="eventos-nota" id="riesgo-etf-matriz-nota"></p>
+        </div>
+        <div class="acc-riesgo-der">
+          <div class="acc-conc-titulo">Simulador de mezcla</div>
+          <div class="acc-editor etf-mezcla-form">
+            <label>Pesos (TICKER:%) <input type="text" id="mezcla-rv-pesos" value="ACWI:50,VIG:25,EFA:15,XLV:10" autocomplete="off" spellcheck="false"></label>
+            <button type="button" class="rebalanceo-guardar" id="mezcla-rv-btn">Simular</button>
+          </div>
+          <p class="acc-ficha-estado" id="mezcla-rv-estado"></p>
+          <div id="mezcla-rv-resultado"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel acc-panel" id="panel-exposicion-rv">
+      <div class="panel-header">
+        <div>
+          <h2>Exposición consolidada del bloque de acciones</h2>
+          <p class="rendimiento-subtitulo" id="exposicion-rv-subtitulo">Cargando...</p>
+        </div>
+        <button type="button" class="panel-toggle" data-panel="panel-exposicion-rv" aria-label="Contraer/expandir panel">▾</button>
+      </div>
+      <div class="acc-editor etf-expo-form">
+        <label><input type="checkbox" id="expo-incluir-cartera" checked> Cartera actual</label>
+        <label>Plan (TICKER:%) <input type="text" id="expo-plan" value="ACWI:50,VIG:25,EFA:15,XLV:10" autocomplete="off" spellcheck="false"></label>
+        <label>Monto del plan (USD) <input type="number" id="expo-monto" min="1" step="100" placeholder="sin plan"></label>
+        <button type="button" class="rebalanceo-guardar" id="expo-btn">Calcular</button>
+      </div>
+      <p class="acc-ficha-estado" id="expo-estado"></p>
+      <div id="exposicion-rv-alertas"></div>
+      <div class="acc-riesgo-cols">
+        <div class="acc-riesgo-izq">
+          <div class="acc-conc-titulo">Por sector</div>
+          <div id="exposicion-rv-sectores"></div>
+          <div class="acc-conc-titulo acc-conc-titulo-sep">Salud total, por vía</div>
+          <div id="exposicion-rv-salud"></div>
+        </div>
+        <div class="acc-riesgo-der">
+          <div class="acc-conc-titulo">Por país</div>
+          <div id="exposicion-rv-paises"></div>
+          <div class="acc-conc-titulo acc-conc-titulo-sep">Las 10 mayores empresas, sumando todas las vías</div>
+          <div id="exposicion-rv-empresas"></div>
+        </div>
+      </div>
+      <div class="acc-conc-titulo acc-conc-titulo-sep">De qué está hecho el bloque</div>
+      <div class="eventos-wrap">
+        <table class="eventos-tabla">
+          <thead>
+            <tr>
+              <th>Componente</th>
+              <th>Origen</th>
+              <th style="text-align:right">USD</th>
+              <th style="text-align:right">% del bloque</th>
+              <th style="text-align:right">% EE.UU.</th>
+              <th style="text-align:right">% salud</th>
+              <th style="text-align:right">Top 3</th>
+              <th>Composición</th>
+            </tr>
+          </thead>
+          <tbody id="exposicion-rv-componentes"></tbody>
+        </table>
+      </div>
+      <p class="eventos-nota" id="exposicion-rv-nota"></p>
     </section>
 
     <section class="panel panel-rebalanceo-standalone" id="panel-rebalanceo">

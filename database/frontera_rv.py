@@ -408,15 +408,27 @@ def _punto(w: np.ndarray, mu: np.ndarray, Sigma: np.ndarray, rf: float) -> dict:
 
 
 def analisis_frontera_rv(con, pesos_actuales: dict[str, float], tope: float = TOPE_DEFAULT,
-                         ventana_sem: int = VENTANA_DEFAULT_SEM, desvio_pp: float = 5.0, hasta=None) -> dict:
+                         ventana_sem: int = VENTANA_DEFAULT_SEM, desvio_pp: float = 5.0, hasta=None,
+                         extra: list[str] | None = None) -> dict:
     """Calculo AL VUELO (no guarda nada). `pesos_actuales`: {ticker: peso 0-1
-    sobre la RV}, ya calculado por tenencias_rv.py. Levanta ValueError con un
-    mensaje para el usuario si no hay datos/activos suficientes."""
-    from datetime import date
+    sobre la RV}, ya calculado por tenencias_rv.py. `extra` (ticket ETF,
+    Fase 2): tickers de la watchlist que entran al universo con peso actual 0
+    (precio desde `precios_candidatas`); los que ya estan en cartera se
+    ignoran. Levanta ValueError con un mensaje para el usuario si no hay
+    datos/activos suficientes o si un extra no esta en la watchlist."""
     from correlacion_rv import _posiciones_vigentes
 
     hasta = hasta if hasta is not None else configuracion.hoy()
     posiciones = _posiciones_vigentes(con)
+    en_cartera = {t for t, _ in posiciones}
+    extra = [t.strip().upper() for t in (extra or []) if t and t.strip()]
+    if extra:
+        watch = {t for (t,) in con.execute("SELECT ticker FROM watchlist_rv;")}
+        fuera = sorted({t for t in extra if t not in watch and t not in en_cartera})
+        if fuera:
+            raise ValueError(f"No están en la watchlist: {', '.join(fuera)}.")
+        extra = list(dict.fromkeys(t for t in extra if t not in en_cartera))
+        posiciones = list(posiciones) + [(t, "candidata") for t in extra]
     tipos = dict(posiciones)
     ins = construir_retornos(con, posiciones, ventana_sem, hasta)
     df = ins["retornos"]
@@ -490,12 +502,18 @@ def analisis_frontera_rv(con, pesos_actuales: dict[str, float], tope: float = TO
     if sobre_tope:
         avisos.append({"tipo": "actual_sobre_tope",
                        "mensaje": f"Tu cartera actual supera el tope de {tope:.0%} en: {', '.join(sobre_tope)} (los óptimos no pueden hacerlo)."})
+    extra_incluidos = [t for t in extra if t in tickers]
+    if extra_incluidos:
+        avisos.append({"tipo": "extra",
+                       "mensaje": f"Sumados desde la watchlist con peso actual 0: {', '.join(extra_incluidos)}.",
+                       "activos": extra_incluidos})
     if cobertura_valor_pct < 99.5:
         avisos.append({"tipo": "cobertura",
                        "mensaje": f"Los activos incluidos cubren el {cobertura_valor_pct:.1f} % de tu RV; los pesos se renormalizan sobre ellos."})
 
     return {
-        "parametros": {"tope_pct": round(tope * 100, 2), "ventana_sem": ventana_sem, "desvio_pp": desvio_pp},
+        "parametros": {"tope_pct": round(tope * 100, 2), "ventana_sem": ventana_sem, "desvio_pp": desvio_pp,
+                       "extra": extra},
         "base": "Retornos semanales simples en USD (subyacente para CEDEARs, MEP para acciones locales); "
                 "retorno esperado = promedio histórico; covarianza muestral (n−1). Anualizado: retorno ×52, σ ×√52.",
         "rotulos": {"min_var": ROTULO_MIN_VAR, "max_sharpe": ROTULO_MAX_SHARPE},

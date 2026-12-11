@@ -439,10 +439,30 @@ def fase_cierres(ctx) -> None:
     LOG(f"  flujo estimado: {flujo_estimado.sincronizar(con, hoy)}")
     r = conciliar_flujos.conciliar(con, hoy)
     LOG(f"  conciliacion: {r['vinculados']} vinculados, {r['no_cobrados']} no cobrados, {len(r['ambiguos'])} ambiguos")
-    for tabla in ("precios", "macro_historico", "precios_candidatas"):
+    for tabla in ("precios", "macro_historico", "precios_candidatas", "per_etf_lecturas", "datos_etf_semanal"):
         n = con.execute(f"DELETE FROM {tabla} WHERE fecha > ?;", (ctx.corte,)).rowcount
         if n:
             LOG(f"  recorte al corte: {n} filas de {tabla} posteriores al {ctx.corte}")
+    n = con.execute("DELETE FROM dividendos_rv WHERE fecha_ex > ?;", (ctx.corte,)).rowcount
+    if n:
+        LOG(f"  recorte al corte: {n} filas de dividendos_rv posteriores al {ctx.corte}")
+    n = con.execute("DELETE FROM per_etf_promedios WHERE fecha_dato > ?;", (ctx.corte,)).rowcount
+    if n:
+        LOG(f"  recorte al corte: {n} filas de per_etf_promedios posteriores al {ctx.corte}")
+    # P/E historico (v2.78): meses posteriores al del corte.
+    n = con.execute("DELETE FROM per_etf_historia WHERE mes > ?;", (ctx.corte[:7],)).rowcount
+    if n:
+        LOG(f"  recorte al corte: {n} meses de per_etf_historia posteriores al {ctx.corte[:7]}")
+    # Registro de liquidez de CEDEARs (v2.79): ruedas posteriores al corte.
+    n = con.execute("DELETE FROM liquidez_cedear WHERE fecha > ?;", (ctx.corte,)).rowcount
+    if n:
+        LOG(f"  recorte al corte: {n} filas de liquidez_cedear posteriores al {ctx.corte}")
+    # Composicion de ETF (v2.77): una foto por ticker; si es posterior al corte se va entera.
+    con.execute("DELETE FROM composicion_etf WHERE ticker IN "
+                "(SELECT ticker FROM composicion_etf_cabecera WHERE fecha_dato > ?);", (ctx.corte,))
+    n = con.execute("DELETE FROM composicion_etf_cabecera WHERE fecha_dato > ?;", (ctx.corte,)).rowcount
+    if n:
+        LOG(f"  recorte al corte: {n} composiciones de ETF posteriores al {ctx.corte}")
     # CME no deja consultar ruedas viejas: el FedWatch por reunion que trae el
     # cargador es el del dia de generacion. Se recorta igual que la serie.
     n = con.execute("DELETE FROM fedwatch_reuniones WHERE fecha_dato > ?;", (ctx.corte,)).rowcount

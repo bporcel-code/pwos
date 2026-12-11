@@ -2439,20 +2439,29 @@ function renderConcentracionRv() {
 }
 
 async function cargarAccionesRv() {
-  const [t, c, sc, rr] = await Promise.all([
+  const [t, c, sc, rr, etf] = await Promise.all([
     fetch("/api/tenencias-rv"), fetch("/api/composicion-rv"), fetch("/api/screener-rv"), fetch("/api/riesgo-rv"),
+    // Ticket ETF, Fase 5: si falla, el resto de la solapa sigue y el error queda en su panel.
+    apiJson("/api/valuacion-etf").catch((err) => ({ error: err.message })),
   ]);
   if (!t.ok || !c.ok || !sc.ok || !rr.ok) throw new Error("La API de tenencias respondió con error");
   tenenciasRvData = await t.json();
   composicionRvData = await c.json();
   screenerRvData = await sc.json();
   riesgoRvData = await rr.json();
+  etfLista = etf;
   renderTenenciasRv();
   renderCubetasRv();
   renderConcentracionRv();
   renderAlertasRv();
   renderScreenerRv();
   renderRiesgoRv();
+  renderEtfRv();
+  renderRiesgoEtf();
+  if (!etfRatios) cargarRatiosEtf();          // sin await: no cambia en el día
+  if (!exposicionRvData) cargarExposicionRv(); // sin await: abre cada ETF por dentro
+  if (!etfCosto) cargarCostoAccesoEtf();       // sin await: puntas en vivo (~7 s)
+  if (!document.getElementById("mezcla-rv-resultado").innerHTML) simularMezclaRv();
   cargarFronteraRv();   // sin await: calculo propio (~1 s), no retrasa el resto de la solapa
   cargarCedearMoneda(); // sin await: red externa (data912 + dolarapi)
   cargarCaroBarato();   // sin await: red externa, todo el universo de ratios_cedear
@@ -2600,6 +2609,7 @@ let fichaIndicadores = [];
 let fichaIndAbierto = null;    // id del indicador con el historial desplegado
 let fichaIndEditando = null;   // id del indicador en edicion
 let fichaFormNuevo = false;
+let fichaIndAutoMsg = "";      // resultado del ultimo "Leer automaticos ahora"
 
 const hoyLocalISO = () => new Date().toLocaleDateString("sv-SE"); // AAAA-MM-DD en hora local
 
@@ -2633,22 +2643,27 @@ async function abrirFicha(ticker, esCandidata = false) {
   fichaIndAbierto = null;
   fichaIndEditando = null;
   fichaFormNuevo = false;
+  fichaIndAutoMsg = "";
   fichaTesis = null;
   fichaIndicadores = [];
+  fichaEtfDatos = null;
   document.getElementById("ficha-rv").classList.remove("hidden");
   renderTenenciasRv(); // resalta la fila seleccionada
   renderScreenerRv();
+  renderEtfRv();
   document.getElementById("ficha-cab").innerHTML = `<span class="acc-tenue">Cargando ${escapeAttr(ticker)}...</span>`;
-  ["ficha-tesis", "ficha-indicadores", "ficha-alertas-pos", "ficha-valuacion-auto", "ficha-valuacion", "ficha-alertas"]
+  ["ficha-etf-izq", "ficha-tesis", "ficha-indicadores", "ficha-alertas-pos", "ficha-valuacion-auto", "ficha-valuacion", "ficha-alertas"]
     .forEach((id) => { document.getElementById(id).innerHTML = ""; });
-  if (esCandidata) {
-    // Una candidata no esta en `activos`: no hay tesis ni indicadores que guardar, solo su valuacion.
+  document.getElementById("ficha-etf-izq").classList.add("hidden");
+  const soloValuacion = async () => {
+    // Una candidata que no esta en `activos`: no hay tesis ni indicadores que guardar, solo su valuacion.
     fichaTesis = { proxima_revision: null };
     renderFichaCab();
     await cargarValuacionFicha();
     document.getElementById("ficha-rv").scrollIntoView({ behavior: "smooth", block: "start" });
-    return;
-  }
+  };
+  // Las candidatas ETF estan en `activos` (Fase 1): tienen tesis e indicadores propios (Fase 6b).
+  if (esCandidata && !esEtf(ticker)) { await soloValuacion(); return; }
   try {
     const [tesis, indicadores] = await Promise.all([
       apiJson(`/api/tesis/${encodeURIComponent(ticker)}`),
@@ -2658,6 +2673,8 @@ async function abrirFicha(ticker, esCandidata = false) {
     fichaTesis = tesis;
     fichaIndicadores = indicadores;
   } catch (err) {
+    if (fichaTicker !== ticker) return;
+    if (esCandidata) { await soloValuacion(); return; } // ETF de la watchlist que no esta en `activos`
     document.getElementById("ficha-cab").innerHTML =
       `<span class="acc-ficha-estado-error">No se pudo cargar la ficha: ${escapeAttr(err.message)}</span>`;
     return;
@@ -2665,7 +2682,7 @@ async function abrirFicha(ticker, esCandidata = false) {
   renderFichaCab();
   renderFichaTesis();
   renderFichaIndicadores();
-  renderFichaAlertasPos();
+  if (!esCandidata) renderFichaAlertasPos();
   renderFichaValuacion();
   renderFichaAlertas();
   cargarValuacionFicha();
@@ -2678,10 +2695,23 @@ function cerrarFicha() {
   document.getElementById("ficha-rv").classList.add("hidden");
   renderTenenciasRv();
   renderScreenerRv();
+  renderEtfRv();
 }
 
 function renderFichaCab() {
   if (!fichaTesis) return;
+  if (fichaEsCandidata && esEtf(fichaTicker)) {
+    const e = etfLista.etf.find((x) => x.ticker === fichaTicker);
+    document.getElementById("ficha-cab").innerHTML = `
+      <div class="acc-ficha-cab-fila">
+        <button type="button" class="rebalanceo-guardar" data-accion="volver">← Volver</button>
+        <span class="acc-ficha-ticker">${escapeAttr(fichaTicker)}</span>
+        <span class="acc-chip acc-chip-tipo">ETF</span><span class="acc-chip acc-chip-tipo">${escapeAttr(ROL_ETF_UI[e?.rol] ?? "Watchlist")}</span>
+        ${chipSemaforoEtf(e?.per?.color)}
+      </div>
+      <div class="acc-tenue">${escapeAttr(e?.nombre ?? "")} · no está en tu cartera. Un ETF se valúa por su P/E contra el promedio de 20 años, no con Graham.${fichaTesis.existe ? ` Próxima revisión de la tesis: <strong>${escapeAttr(fichaTesis.proxima_revision ?? "sin definir")}</strong>.` : ""}</div>`;
+    return;
+  }
   if (fichaEsCandidata) {
     const fila = (screenerRvData?.filas ?? []).find((x) => x.ticker === fichaTicker);
     document.getElementById("ficha-cab").innerHTML = `
@@ -2702,7 +2732,7 @@ function renderFichaCab() {
     <div class="acc-ficha-cab-fila">
       <button type="button" class="rebalanceo-guardar" data-accion="volver">← Volver</button>
       <span class="acc-ficha-ticker">${escapeAttr(fichaTicker)}</span>
-      ${p ? `<span class="acc-chip acc-chip-tipo">${p.tipo === "cedear" ? "CEDEAR" : "Acción"}</span>${chipCubeta(p.cubeta)}` : ""}
+      ${p ? `<span class="acc-chip acc-chip-tipo">${p.tipo === "cedear" ? "CEDEAR" : "Acción"}</span>${esEtf(fichaTicker) ? `<span class="acc-chip acc-chip-tipo">ETF</span>` : ""}${chipCubeta(p.cubeta)}` : ""}
       ${sem}
       ${cedear}
     </div>
@@ -2729,20 +2759,38 @@ function botonGuardarSeccion(seccionId, texto) {
     <span class="acc-ficha-estado" id="estado-${seccionId}"></span></div>`;
 }
 
+function filasTexto(v, minimo = 2) {
+  // Alto del textarea segun el texto (las tesis de ETF vienen del vault y son largas).
+  const lineas = String(v ?? "").split("\n").reduce((n, l) => n + Math.max(1, Math.ceil(l.length / 90)), 0);
+  return Math.min(Math.max(minimo, lineas), 14);
+}
+
 function renderFichaTesis() {
   const t = fichaTesis;
+  const etf = esEtf(fichaTicker);
+  const campo = (c, etiqueta) => campoTexto(c, etiqueta, t[c], filasTexto(t[c]));
   document.getElementById("ficha-tesis").innerHTML = `
     <h3 class="acc-ficha-titulo">Tesis</h3>
-    ${campoTexto("tendencia_secular", "Tendencia macro / secular", t.tendencia_secular)}
-    ${campoTexto("motivo", "Tesis en 2 frases", t.motivo)}
-    ${campoTexto("ventaja_competitiva", "Ventaja competitiva", t.ventaja_competitiva)}
-    ${campoTexto("riesgo", "Riesgos principales", t.riesgo)}
-    ${campoTexto("pre_mortem", "Pre-mortem: si dentro de 3 años perdí 40 %, ¿por qué?", t.pre_mortem)}
+    ${etf ? `<p class="eventos-nota">La tesis de un ETF se carga desde su ficha del vault (cargar_tesis_etf.py) y se vuelve a cargar cada vez que la ficha cambia: lo que edites acá lo pisa la próxima carga.</p>` : ""}
+    ${etf ? campo("ventaja_competitiva", "Qué es y qué tiene adentro") : ""}
+    ${campo("tendencia_secular", "Tendencia macro / secular")}
+    ${campo("motivo", "Tesis en 2 frases")}
+    ${etf ? "" : campo("ventaja_competitiva", "Ventaja competitiva")}
+    ${campo("riesgo", "Riesgos principales")}
+    ${campo("pre_mortem", "Pre-mortem: si dentro de 3 años perdí 40 %, ¿por qué?")}
     ${botonGuardarSeccion("ficha-tesis", "Guardar tesis")}`;
 }
 
 function renderFichaValuacion() {
   const t = fichaTesis;
+  if (esEtf(fichaTicker)) {
+    // Un ETF no tiene valor intrínseco por cuota: solo queda la próxima revisión de la tesis.
+    document.getElementById("ficha-valuacion").innerHTML = `
+      <h3 class="acc-ficha-titulo">Revisión</h3>
+      <div class="acc-ficha-grid2">${campoFecha("proxima_revision", "Próxima revisión", t.proxima_revision)}</div>
+      ${botonGuardarSeccion("ficha-valuacion", "Guardar")}`;
+    return;
+  }
   document.getElementById("ficha-valuacion").innerHTML = `
     <h3 class="acc-ficha-titulo">Valuación</h3>
     <div class="acc-ficha-grid2">
@@ -2759,9 +2807,9 @@ function renderFichaAlertas() {
   const t = fichaTesis;
   document.getElementById("ficha-alertas").innerHTML = `
     <h3 class="acc-ficha-titulo">Alertas tempranas y ruptura de tesis</h3>
-    ${campoTexto("alertas_sumar", "Señales para sumar", t.alertas_sumar)}
-    ${campoTexto("alertas_reducir", "Señales para reducir o descartar", t.alertas_reducir)}
-    ${campoTexto("criterio_venta", "Ruptura de tesis, con números", t.criterio_venta)}
+    ${campoTexto("alertas_sumar", "Señales para sumar", t.alertas_sumar, filasTexto(t.alertas_sumar))}
+    ${campoTexto("alertas_reducir", "Señales para reducir o descartar", t.alertas_reducir, filasTexto(t.alertas_reducir))}
+    ${campoTexto("criterio_venta", "Ruptura de tesis, con números", t.criterio_venta, filasTexto(t.criterio_venta))}
     <p class="eventos-nota">Revisión obligatoria si la posición cae ~${tenenciasRvData.parametros.revision_obligatoria_caida_pct} % desde la entrada: rehacer el análisis y decidir por escrito. No es una orden de venta.</p>
     ${botonGuardarSeccion("ficha-alertas", "Guardar alertas")}`;
 }
@@ -2805,6 +2853,11 @@ async function guardarSeccionFicha(seccionId) {
 function textoUmbrales(i) {
   const v = fmtCantidad(i.umbral_verde);
   const r = fmtCantidad(i.umbral_rojo);
+  if (i.direccion === "rango") {
+    const va = fmtCantidad(i.umbral_verde_alto);
+    const ra = fmtCantidad(i.umbral_rojo_alto);
+    return { verde: `${v} – ${va}`, amarillo: `${r} – ${v} y ${va} – ${ra}`, rojo: `≤ ${r} o ≥ ${ra}` };
+  }
   return i.direccion === "mayor_es_mejor"
     ? { verde: `≥ ${v}`, amarillo: `${r} – ${v}`, rojo: `≤ ${r}` }
     : { verde: `≤ ${v}`, amarillo: `${v} – ${r}`, rojo: `≥ ${r}` };
@@ -2821,10 +2874,14 @@ function formIndicador(prefijo, i = null) {
         <select data-campo="direccion">
           <option value="mayor_es_mejor"${dir === "mayor_es_mejor" ? " selected" : ""}>Mayor es mejor</option>
           <option value="menor_es_mejor"${dir === "menor_es_mejor" ? " selected" : ""}>Menor es mejor</option>
+          <option value="rango"${dir === "rango" ? " selected" : ""}>Rango (zona normal)</option>
         </select>
       </label>
-      <label>Umbral verde <input type="number" step="any" data-campo="umbral_verde" value="${i?.umbral_verde ?? ""}"></label>
-      <label>Umbral rojo <input type="number" step="any" data-campo="umbral_rojo" value="${i?.umbral_rojo ?? ""}"></label>
+      <label>Umbral verde <input type="number" step="any" data-campo="umbral_verde" value="${i?.umbral_verde ?? ""}" title="En un rango: el límite de abajo del verde"></label>
+      <label>Umbral rojo <input type="number" step="any" data-campo="umbral_rojo" value="${i?.umbral_rojo ?? ""}" title="En un rango: el rojo de abajo"></label>
+      <label>Verde alto <input type="number" step="any" data-campo="umbral_verde_alto" value="${i?.umbral_verde_alto ?? ""}" title="Solo en un rango: el límite de arriba del verde"></label>
+      <label>Rojo alto <input type="number" step="any" data-campo="umbral_rojo_alto" value="${i?.umbral_rojo_alto ?? ""}" title="Solo en un rango: el rojo de arriba"></label>
+      <label>Lectura automática <input type="text" data-campo="clave_auto" value="${escapeAttr(i?.clave_auto)}" placeholder="vacío = a mano" title="Clave de lectura_auto_tesis.py, p. ej. per_vs_promedio_20_pct o macro:ccl_mep_brecha_pct"></label>
     </div>`;
 }
 
@@ -2837,7 +2894,7 @@ function filaIndicador(i) {
   const btn = (accion, txt) => `<button type="button" class="acc-mini-btn" data-accion="${accion}" data-id="${i.id}">${txt}</button>`;
   let html = `
     <tr class="${i.activo ? "" : "acc-ind-archivado"}">
-      <td><strong>${escapeAttr(i.nombre)}</strong>${arch}</td>
+      <td><strong>${escapeAttr(i.nombre)}</strong>${i.clave_auto ? ` <span class="acc-chip" title="Lectura automática semanal: ${escapeAttr(i.clave_auto)}">auto</span>` : ""}${arch}</td>
       <td class="acc-tenue">${escapeAttr(i.fuente) || "—"}</td>
       <td class="acc-tenue">${escapeAttr(i.frecuencia) || "—"}</td>
       <td>${u.verde}</td><td>${u.amarillo}</td><td>${u.rojo}</td>
@@ -2893,6 +2950,7 @@ function renderFichaIndicadores() {
             <button type="button" class="acc-mini-btn" data-accion="cancelar-nuevo">Cancelar</button>
           </div></div>`
       : `<button type="button" class="rebalanceo-guardar acc-ind-agregar" data-accion="nuevo">+ Agregar indicador</button>`}
+    ${fichaIndicadores.some((i) => i.clave_auto) ? `<button type="button" class="acc-mini-btn" data-accion="leer-auto" title="Carga hoy la lectura de los indicadores automáticos de todas las tesis (lo mismo que el job semanal)">Leer automáticos ahora</button> <span class="acc-ficha-estado" id="ficha-ind-auto-estado">${escapeAttr(fichaIndAutoMsg)}</span>` : ""}
     <p class="eventos-nota">Dos lecturas seguidas en amarillo → frenar aportes. Una lectura roja → reducir de forma escalonada, salvo que documentes por escrito por qué la tesis sigue viva: escribí una entrada de esta posición en la bitácora de tesis (abajo) con fecha igual o posterior a la lectura.</p>`;
 }
 
@@ -2922,6 +2980,14 @@ function datosFormIndicador(prefijo, id = "") {
   if (c.umbral_verde === null || c.umbral_rojo === null || Number.isNaN(c.umbral_verde) || Number.isNaN(c.umbral_rojo)) {
     throw new Error("Completá el umbral verde y el rojo.");
   }
+  if (c.direccion === "rango") {
+    if (c.umbral_verde_alto === null || c.umbral_rojo_alto === null || Number.isNaN(c.umbral_verde_alto) || Number.isNaN(c.umbral_rojo_alto)) {
+      throw new Error("Un rango necesita también el verde alto y el rojo alto.");
+    }
+  } else {
+    c.umbral_verde_alto = null; // fuera de un rango no van (el servidor los rechaza)
+    c.umbral_rojo_alto = null;
+  }
   return c;
 }
 
@@ -2933,6 +2999,8 @@ function manejarClickFicha(e) {
     case "volver": cerrarFicha(); break;
     case "refrescar-uno": refrescarFundamentales(fichaTicker, document.getElementById("ficha-valuacion-estado")); break;
     case "guardar-seccion": guardarSeccionFicha(btn.dataset.seccion); break;
+    case "etf-promedio": guardarCargaEtf("promedio"); break;
+    case "etf-lectura": guardarCargaEtf("lectura"); break;
     case "nuevo": fichaFormNuevo = true; renderFichaIndicadores(); break;
     case "cancelar-nuevo": fichaFormNuevo = false; renderFichaIndicadores(); break;
     case "guardar-nuevo":
@@ -2974,6 +3042,14 @@ function manejarClickFicha(e) {
         const c = recolectarCampos(document.querySelector(`[data-form="lectura"][data-id="${id}"]`));
         if (!c.fecha || c.valor === null || Number.isNaN(c.valor)) throw new Error("Completá la fecha y el valor de la lectura.");
         await apiJson(`/api/tesis-indicadores/${id}/historial`, "POST", { fecha: c.fecha, valor: c.valor });
+      });
+      break;
+    case "leer-auto":
+      operarIndicador(async () => {
+        const r = await apiJson("/api/refrescar-indicadores-tesis", "POST");
+        const mias = r.indicadores.filter((x) => x.ticker === fichaTicker && x.valor === null);
+        fichaIndAutoMsg = `${r.leidos} leídos, ${r.sin_dato} sin dato`
+          + (mias.length ? ` — sin dato acá: ${mias.map((x) => `${x.nombre} (${x.detalle})`).join("; ")}` : "");
       });
       break;
     case "borrar-lectura":
@@ -3032,13 +3108,16 @@ function chipGate(gate, nombre) {
 // ---- Screener ---------------------------------------------------------------
 
 function renderScreenerRv() {
-  const d = screenerRvData;
-  if (!d) return;
+  const crudo = screenerRvData;
+  if (!crudo) return;
+  const etfFuera = crudo.filas.filter((f) => esEtf(f.ticker)).map((f) => f.ticker);
+  const d = { ...crudo, filas: crudo.filas.filter((f) => !esEtf(f.ticker)), top5: crudo.top5.filter((f) => !esEtf(f.ticker)) };
   const nCartera = d.filas.filter((f) => f.origen === "cartera").length;
   const nCand = d.filas.length - nCartera;
   document.getElementById("screener-rv-subtitulo").textContent =
     `${nCartera} posiciones · ${nCand} candidata${nCand === 1 ? "" : "s"} · ${d.con_margen} con margen de seguridad calculado`
-    + (d.sin_fundamentales.length ? ` · sin fundamentales: ${d.sin_fundamentales.join(", ")}` : "");
+    + (d.sin_fundamentales.length ? ` · sin fundamentales: ${d.sin_fundamentales.join(", ")}` : "")
+    + (etfFuera.length ? ` · ETF en su panel (sin Graham): ${etfFuera.join(", ")}` : "");
 
   document.getElementById("screener-body").innerHTML = d.filas
     .map((x) => {
@@ -3160,6 +3239,7 @@ document.getElementById("screener-top5").addEventListener("click", (e) => {
 async function cargarValuacionFicha() {
   const ticker = fichaTicker;
   if (!ticker) return;
+  if (esEtf(ticker)) { await cargarFichaEtf(ticker); return; }
   try {
     const v = await apiJson(`/api/valuacion-rv/${encodeURIComponent(ticker)}`);
     if (fichaTicker !== ticker) return;
@@ -3320,6 +3400,745 @@ function renderRiesgoRv() {
   if (d.confianza_baja.length) chips.push(`<span class="acc-chip acc-chip-sin" title="Menos de ${d.min_meses_alta_confianza} meses de historial en común">confianza baja: ${d.confianza_baja.join(", ")}</span>`);
   if (d.sin_datos_suficientes.length) chips.push(`<span class="acc-chip acc-chip-sin" title="Menos de ${d.min_semanas_minimo} semanas de historial">sin datos suficientes: ${d.sin_datos_suficientes.join(", ")}</span>`);
   document.getElementById("riesgo-chips").innerHTML = chips.join("") || `<span class="acc-tenue">${escapeAttr(d.base)}</span>`;
+}
+
+// ---- ETF (ticket «Adaptar la solapa Acciones para ETF», Fase 5, 2026-12-10) ----
+// Pantalla de lo que armaron las fases 1-4 y los ratios (v2.78). Un ETF no se
+// valúa con Graham: P/E contra su promedio de 20 años con semáforo, dividendo,
+// costo anual, composición y riesgo mensual contra ACWI. Todo sale de la base
+// por GET; los únicos POST son la carga a mano de un promedio o una lectura.
+
+let etfLista = null;          // /api/valuacion-etf ({error} si falló)
+let etfRatios = null;         // /api/valuacion-etf/ratios
+let etfRatioSel = null;       // "EFA/SPY"
+let exposicionRvData = null;  // /api/exposicion-rv
+let fichaEtfDatos = null;     // {ticker, valuacion, composicion}
+
+const ROL_ETF_UI = { candidata: "Candidata", referencia: "Referencia", cartera: "En cartera" };
+const NOMBRE_REF_RATIO = { SPY: "S&P 500", ACWI: "ACWI" };
+const LECTURA_VENTANA_UI = { grande: "grande", normal: "normal", chico: "chico" };
+
+function esEtf(ticker) {
+  return Array.isArray(etfLista?.etf) && etfLista.etf.some((e) => e.ticker === ticker);
+}
+
+function chipSemaforoEtf(color, titulo = "") {
+  const tit = titulo ? ` title="${escapeAttr(titulo)}"` : "";
+  return color && ESTADO_UI[color]
+    ? `<span class="acc-est acc-est-${color}"${tit}>${ESTADO_UI[color]}</span>`
+    : `<span class="acc-est acc-est-sin"${tit}>Sin semáforo</span>`;
+}
+
+function fmtUsdGrande(v) {
+  if (v === null || v === undefined) return "—";
+  if (v >= 1e9) return `USD ${fmtNum(v / 1e9, 1)} mil M`;
+  if (v >= 1e6) return `USD ${fmtNum(v / 1e6, 1)} M`;
+  return fmtUsdAr(v);
+}
+
+const BASE_PER_UI = { ttm: "12 meses", forward: "proyectado" };
+
+// ---- Tabla de ETF ---------------------------------------------------------------
+
+function renderEtfRv() {
+  const sub = document.getElementById("etf-rv-subtitulo");
+  const body = document.getElementById("etf-rv-body");
+  if (!etfLista) return;
+  if (etfLista.error) {
+    sub.textContent = "No se pudo cargar la valuación de los ETF.";
+    body.innerHTML = `<tr><td colspan="11" class="acc-ficha-estado-error">${escapeAttr(etfLista.error)}</td></tr>`;
+    return;
+  }
+  const verTodos = document.getElementById("etf-ver-referencias").checked;
+  const filas = etfLista.etf.filter((e) => verTodos || e.rol === "candidata");
+  const cuenta = (c) => etfLista.etf.filter((e) => e.rol === "candidata" && e.per.color === c).length;
+  sub.textContent = `${etfLista.etf.filter((e) => e.rol === "candidata").length} candidatas · `
+    + `verde ${cuenta("verde")} · amarillo ${cuenta("amarillo")} · rojo ${cuenta("rojo")} · sin semáforo ${cuenta("sin_dato")}`;
+  body.innerHTML = filas.map((e) => {
+    const p = e.per, d = e.dividendo, f = e.fondo ?? {};
+    const t = escapeAttr(e.ticker);
+    const perHoy = p.per ? `${fmtNum(p.per.per, 1)} <span class="acc-tenue">${escapeAttr(BASE_PER_UI[p.per.base] ?? p.per.base)}</span>` : "—";
+    const avisos = (p.avisos ?? []).map((a) => a.mensaje).join(" · ");
+    const titSem = [p.rotulo, avisos].filter(Boolean).join(" — ");
+    return `
+      <tr data-ticker="${t}" data-origen="${e.rol === "cartera" ? "cartera" : "watchlist"}" class="etf-fila${fichaTicker === e.ticker ? " acc-fila-sel" : ""}" title="${escapeAttr(e.nombre ?? "")}">
+        <td><strong>${t}</strong><span class="acc-chip acc-chip-tipo">ETF</span></td>
+        <td>${escapeAttr(ROL_ETF_UI[e.rol] ?? e.rol ?? "—")}</td>
+        <td class="eventos-monto" title="${p.per ? escapeAttr(`${p.per.fuente} · ${p.per.fecha}`) : ""}">${perHoy}</td>
+        <td class="eventos-monto" title="${p.promedio_20 ? escapeAttr(`${p.promedio_20.fuente} · ${p.promedio_20.fecha_dato}`) : ""}">${p.promedio_20 ? fmtNum(p.promedio_20.per_promedio, 1) : "—"}</td>
+        <td class="eventos-monto">${p.ratio_pct !== null && p.ratio_pct !== undefined ? fmtPctAr(p.ratio_pct, 0) : "—"}</td>
+        <td>${chipSemaforoEtf(p.color, titSem)}${avisos ? ` <span class="acc-ambar-txt" title="${escapeAttr(avisos)}">⚠</span>` : ""}</td>
+        <td class="eventos-monto">${p.per_limite_verde !== null && p.per_limite_verde !== undefined ? fmtNum(p.per_limite_verde, 1) : "—"}</td>
+        <td class="eventos-monto">${fmtPctAr(d?.rendimiento_12m_pct, 2)}</td>
+        <td class="eventos-monto">${fmtPctAr(d?.crecimiento_compuesto_5a_pct, 1)}</td>
+        <td class="eventos-monto">${fmtPctAr(f.expense_ratio_pct, 2)}</td>
+        <td class="eventos-monto">${fmtUsdGrande(f.patrimonio_usd)}</td>
+      </tr>`;
+  }).join("") || `<tr><td colspan="11" class="acc-tenue">Sin ETF en la watchlist.</td></tr>`;
+  const r = etfLista.reglas;
+  document.getElementById("etf-rv-nota").textContent =
+    `Semáforo: P/E hoy contra su promedio de ${r.anios_semaforo} años en la misma base — verde ≤ ${fmtNum(r.verde_hasta_pct, 0)} %, `
+    + `amarillo hasta ${fmtNum(r.amarillo_hasta_pct, 0)} %, rojo por encima (no se compra; no se vende por precio). `
+    + `Los promedios de ${r.anios_referencia.join(" y ")} años son solo referencia. Clic en un ETF abre su ficha (sin métricas de Graham).`;
+}
+
+// ---- Costo total de acceso por CEDEAR (Fase 6a) -----------------------------------
+
+let etfCosto = null;
+
+// Volumen diario: redondeado a miles; los centavos no dicen nada acá.
+function fmtUsdVol(v) {
+  if (!v) return "—";
+  return v >= 1e6 ? fmtUsdGrande(v) : `USD ${fmtNum(v / 1e3, 0)} mil`;
+}
+
+const FUENTE_COSTO_UI = {
+  en_vivo: "en vivo",
+  promedio_20: "promedio del registro",
+  fuera_de_rueda: "último dato, fuera de rueda",
+};
+
+async function cargarCostoAccesoEtf() {
+  const estado = document.getElementById("etf-costo-estado");
+  const monto = Number(document.getElementById("etf-costo-monto").value);
+  estado.className = "acc-ficha-estado";
+  if (!(monto > 0)) {
+    estado.textContent = "Poné un monto mayor que cero.";
+    estado.classList.add("acc-ficha-estado-error");
+    return;
+  }
+  estado.textContent = "Calculando...";
+  try {
+    etfCosto = await apiJson(`/api/costo-acceso-etf?monto_usd=${encodeURIComponent(monto)}`);
+    estado.textContent = "";
+  } catch (err) {
+    etfCosto = { error: err.message };
+    estado.textContent = "";
+  }
+  renderCostoAccesoEtf();
+  if (fichaTicker && fichaEtfDatos?.ticker === fichaTicker) renderFichaEtf();
+}
+
+function costoEtf(ticker) {
+  return Array.isArray(etfCosto?.etf) ? etfCosto.etf.find((e) => e.ticker_etf === ticker) : null;
+}
+
+function renderCostoAccesoEtf() {
+  const sub = document.getElementById("etf-costo-subtitulo");
+  const body = document.getElementById("etf-costo-body");
+  const nota = document.getElementById("etf-costo-nota");
+  if (!etfCosto) return;
+  if (etfCosto.error) {
+    sub.textContent = "No se pudo calcular el costo de acceso.";
+    body.innerHTML = `<tr><td colspan="10" class="acc-ficha-estado-error">${escapeAttr(etfCosto.error)}</td></tr>`;
+    nota.textContent = "";
+    return;
+  }
+  const c = etfCosto;
+  const com = c.comision;
+  sub.textContent = `Compra de ${fmtUsdAr(c.monto_usd)} · `
+    + (!c.fuera_de_horario ? "en rueda: spread y prima en vivo"
+      : c.etf.some((e) => Object.values(e.rutas ?? {}).some((r) => r.spread_fuente === "promedio_20"))
+        ? "fuera de rueda: spread y prima del registro de liquidez"
+        : "fuera de rueda y sin registro todavía: puntas viejas del libro, solo como referencia")
+    + ` · MEP ${fmtNum(c.mep, 2)} · CCL ${fmtNum(c.ccl, 2)} · brecha ${fmtPctAr(c.brecha_pct, 2)}`;
+  body.innerHTML = c.etf.map((e) => {
+    const r = e.rutas?.[e.ruta_mas_barata];
+    const t = escapeAttr(e.ticker_etf);
+    const volumen = Object.values(e.rutas ?? {}).reduce((s, x) => s + (x.liquidez_20?.monto_usd ?? 0), 0);
+    const avisos = (e.avisos ?? []).join(" · ");
+    if (!r) {
+      return `<tr data-ticker="${t}" data-origen="${e.rol === "cartera" ? "cartera" : "watchlist"}" class="etf-fila">
+        <td><strong>${t}</strong></td><td colspan="9" class="acc-tenue">${escapeAttr(avisos || "Sin puntas ni registro de liquidez.")}</td></tr>`;
+    }
+    const fuente = (f) => escapeAttr(FUENTE_COSTO_UI[f] ?? f ?? "");
+    return `
+      <tr data-ticker="${t}" data-origen="${e.rol === "cartera" ? "cartera" : "watchlist"}" class="etf-fila${fichaTicker === e.ticker_etf ? " acc-fila-sel" : ""}">
+        <td><strong>${t}</strong>${avisos ? ` <span class="acc-ambar-txt" title="${escapeAttr(avisos)}">⚠</span>` : ""}</td>
+        <td title="Especie ${escapeAttr(r.especie ?? "—")}">${escapeAttr(r.nombre)}</td>
+        <td class="eventos-monto" title="${fuente(r.spread_fuente)}">${fmtPctAr(r.spread_pct, 2)}</td>
+        <td class="eventos-monto" title="${fuente(r.prima_fuente)}">${fmtPctAr(r.prima_pct, 2)}</td>
+        <td class="eventos-monto">${fmtPctAr(r.comision_pct, 2)}</td>
+        <td class="eventos-monto"><strong>${fmtPctAr(r.entrada_total_pct, 2)}</strong></td>
+        <td class="eventos-monto">${fmtUsdAr(r.usd?.entrada_total)}</td>
+        <td class="eventos-monto" title="${fmtUsdAr(r.usd?.ida_y_vuelta_seguro)}">${fmtPctAr(r.ida_y_vuelta_seguro_pct, 2)}</td>
+        <td class="eventos-monto" title="${fmtUsdAr(e.costo_anual_usd)} por año">${fmtPctAr(e.expense_ratio_pct, 2)}</td>
+        <td class="eventos-monto">${fmtUsdVol(volumen)}</td>
+      </tr>`;
+  }).join("") || `<tr><td colspan="10" class="acc-tenue">Sin ETF candidatas ni en cartera.</td></tr>`;
+  nota.textContent =
+    `Comisión: ${com ? `${com.broker}, ${fmtPctAr(com.pct, 2)} de un lado (${com.fuente})` : "sin tarifario cargado"}. `
+    + `La prima se recupera si al vender sigue igual; por eso «ida y vuelta» cuenta solo spread y comisión. `
+    + `La brecha CCL/MEP es un riesgo, no un costo: pesa si al salir hay que pasar por cable. `
+    + `El promedio del registro usa hasta ${c.ruedas_promedio} ruedas. Clic en un ETF abre el desglose de las dos rutas en su ficha.`
+    + (c.error_mercado ? ` Mercado en vivo no disponible: ${c.error_mercado}.` : "");
+}
+
+document.getElementById("etf-costo-btn").addEventListener("click", cargarCostoAccesoEtf);
+document.getElementById("etf-costo-monto").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") cargarCostoAccesoEtf();
+});
+document.getElementById("etf-costo-body").addEventListener("click", (e) => {
+  const fila = e.target.closest("tr[data-ticker]");
+  if (!fila) return;
+  const enCartera = (tenenciasRvData?.posiciones ?? []).some((p) => p.ticker === fila.dataset.ticker);
+  abrirFicha(fila.dataset.ticker, !enCartera);
+});
+
+function bloqueFichaCosto(ticker) {
+  const titulo = `<h3 class="acc-ficha-titulo">Costo total de acceso por CEDEAR</h3>`;
+  if (!etfCosto) return `${titulo}<div class="acc-tenue">Cargando...</div>`;
+  if (etfCosto.error) return `${titulo}<div class="acc-ficha-estado-error">${escapeAttr(etfCosto.error)}</div>`;
+  const e = costoEtf(ticker);
+  if (!e) return `${titulo}<div class="acc-tenue">Sin cálculo para este ETF (solo candidatas y ETF en cartera).</div>`;
+  const rutas = Object.values(e.rutas ?? {});
+  if (!rutas.length) return `${titulo}<div class="acc-tenue">${escapeAttr((e.avisos ?? []).join(" · ") || "Sin puntas ni registro de liquidez.")}</div>`;
+  const celda = (r, k, dec = 2) => `<td class="eventos-monto">${fmtPctAr(r[k], dec)}</td>`;
+  const celdaUsd = (r, k) => `<td class="eventos-monto">${fmtUsdAr(r.usd?.[k])}</td>`;
+  const filas = [
+    ["Spread (puntas)", (r) => `<td class="eventos-monto" title="${escapeAttr(FUENTE_COSTO_UI[r.spread_fuente] ?? "")}">${fmtPctAr(r.spread_pct, 2)}</td><td></td>`],
+    ["Mitad del spread (al entrar)", (r) => celda(r, "spread_mitad_pct") + celdaUsd(r, "spread_mitad")],
+    ["Prima contra Nueva York", (r) => `<td class="eventos-monto" title="${escapeAttr(FUENTE_COSTO_UI[r.prima_fuente] ?? "")}">${fmtPctAr(r.prima_pct, 2)}</td>` + celdaUsd(r, "prima")],
+    ["Comisión del broker (un lado)", (r) => celda(r, "comision_pct") + celdaUsd(r, "comision")],
+    ["<strong>Entrada total</strong>", (r) => `<td class="eventos-monto"><strong>${fmtPctAr(r.entrada_total_pct, 2)}</strong></td><td class="eventos-monto"><strong>${fmtUsdAr(r.usd?.entrada_total)}</strong></td>`],
+    ["Ida y vuelta seguro", (r) => celda(r, "ida_y_vuelta_seguro_pct") + celdaUsd(r, "ida_y_vuelta_seguro")],
+    ["Volumen por día (registro)", (r) => `<td class="eventos-monto" colspan="2">${r.liquidez_20 ? `${fmtUsdVol(r.liquidez_20.monto_usd)} <span class="acc-tenue">(${r.liquidez_20.ruedas} de ${r.liquidez_20.ruedas_objetivo} ruedas)</span>` : "—"}</td>`],
+  ];
+  const cab = rutas.map((r) => `<th colspan="2" style="text-align:center">${escapeAttr(r.nombre)}${r.segmento === e.ruta_mas_barata ? ` <span class="acc-chip">más barata</span>` : ""}<div class="acc-tenue">${escapeAttr(r.especie ?? "")}</div></th>`).join("");
+  const avisos = (e.avisos ?? []).map((a) => `<div class="frontera-aviso">${escapeAttr(a)}</div>`).join("");
+  return `
+    ${titulo}
+    <p class="eventos-nota">Compra de ${fmtUsdAr(e.monto_usd)} (el monto se cambia en la tabla de la solapa).</p>
+    ${avisos}
+    <table class="eventos-tabla etf-tabla-chica etf-tabla-costo"><thead><tr><th></th>${cab}</tr></thead><tbody>
+      ${filas.map(([nombre, f]) => `<tr><td>${nombre}</td>${rutas.map(f).join("")}</tr>`).join("")}
+    </tbody></table>
+    <div class="etf-cifras">
+      <div><span class="acc-tenue">Costo anual del ETF</span><strong>${fmtPctAr(e.expense_ratio_pct, 2)}</strong><span class="acc-tenue">${fmtUsdAr(e.costo_anual_usd)} por año</span></div>
+      <div><span class="acc-tenue">Brecha CCL/MEP (riesgo)</span><strong>${fmtPctAr(e.brecha_pct, 2)}</strong><span class="acc-tenue">${fmtUsdAr(e.brecha_usd)} si se sale por cable</span></div>
+    </div>`;
+}
+
+document.getElementById("etf-ver-referencias").addEventListener("change", renderEtfRv);
+document.getElementById("etf-rv-body").addEventListener("click", (e) => {
+  const fila = e.target.closest("tr[data-ticker]");
+  if (!fila) return;
+  const enCartera = (tenenciasRvData?.posiciones ?? []).some((p) => p.ticker === fila.dataset.ticker);
+  abrirFicha(fila.dataset.ticker, !enCartera);
+});
+
+// ---- Ratios entre ETF -----------------------------------------------------------
+
+const claveRatio = (r) => `${r.etf}/${r.referencia}`;
+
+async function cargarRatiosEtf() {
+  try {
+    etfRatios = await apiJson("/api/valuacion-etf/ratios");
+  } catch (err) {
+    etfRatios = { error: err.message };
+  }
+  renderRatiosEtf();
+}
+
+function renderRatiosEtf() {
+  const body = document.getElementById("etf-ratios-body");
+  if (!etfRatios) return;
+  if (etfRatios.error) {
+    body.innerHTML = `<tr><td colspan="10" class="acc-ficha-estado-error">${escapeAttr(etfRatios.error)}</td></tr>`;
+    return;
+  }
+  const pr = etfRatios.parametros;
+  document.getElementById("etf-ratios-subtitulo").textContent =
+    `P/E de 12 meses del ETF ÷ P/E de la referencia, mes a mes. Descuento «grande» = más de ${fmtNum(pr.umbral_sigma, 1)} σ por debajo del promedio; «chico» = más de ${fmtNum(pr.umbral_sigma, 1)} σ por encima.`;
+  const conSerie = etfRatios.ratios.filter((r) => r.estado === "ok");
+  if (!etfRatioSel || !conSerie.some((r) => claveRatio(r) === etfRatioSel)) etfRatioSel = conSerie[0] ? claveRatio(conSerie[0]) : null;
+  body.innerHTML = etfRatios.ratios.map((r) => {
+    const nombre = `${escapeAttr(r.etf)} ÷ ${escapeAttr(NOMBRE_REF_RATIO[r.referencia] ?? r.referencia)}`;
+    if (r.estado !== "ok") {
+      return `<tr><td><strong>${nombre}</strong></td><td colspan="9" class="acc-tenue">${escapeAttr(r.mensaje || (r.avisos ?? []).join(" · ") || "Sin historia del P/E.")}</td></tr>`;
+    }
+    const sel = claveRatio(r) === etfRatioSel;
+    const avisos = (r.avisos ?? []).join(" · ");
+    const titSem = `20 años: descuento ${r.lectura_20} (z ${fmtNum(r.z_20, 2)}) · 10 años: ${r.lectura_10} (z ${fmtNum(r.z_10, 2)}). Verde solo si las dos ventanas dan descuento grande; rojo si las dos dan chico; si no coinciden, amarillo.`;
+    return `
+      <tr data-ratio="${escapeAttr(claveRatio(r))}" class="etf-fila${sel ? " acc-fila-sel" : ""}" title="${escapeAttr(`${r.serie_etf} ÷ ${r.serie_referencia} · ${r.fuente} · desde ${r.desde}`)}">
+        <td><strong>${nombre}</strong>${r.mes_hoy ? ` <span class="acc-tenue">${escapeAttr(r.mes_hoy)}</span>` : ""}${avisos ? ` <span class="acc-ambar-txt" title="${escapeAttr(avisos)}">⚠</span>` : ""}</td>
+        <td class="eventos-monto"><strong>${fmtNum(r.hoy, 3)}</strong></td>
+        <td class="eventos-monto">${fmtNum(r.promedio_10, 3)}</td>
+        <td class="eventos-monto">${fmtNum(r.promedio_20, 3)}</td>
+        <td class="eventos-monto">${fmtNum(r.desvio_20, 3)}</td>
+        <td class="eventos-monto">${fmtNum(r.z_20, 2)}</td>
+        <td class="eventos-monto">${fmtNum(r.z_10, 2)}</td>
+        <td class="eventos-monto">${r.percentil_20 !== null && r.percentil_20 !== undefined ? fmtNum(r.percentil_20, 0) : "—"}</td>
+        <td>${escapeAttr(LECTURA_VENTANA_UI[r.lectura_20] ?? "—")} / ${escapeAttr(LECTURA_VENTANA_UI[r.lectura_10] ?? "—")}</td>
+        <td>${chipSemaforoEtf(r.semaforo, titSem)}</td>
+      </tr>`;
+  }).join("");
+  const series = etfRatios.series.map((s) => `${s.ticker}: ${s.serie} (${s.desde} → ${s.hasta}${s.descartados.length ? `; descartado ${s.descartados.map((x) => `${x.mes} (${fmtNum(x.per, 2)})`).join(", ")}` : ""})`).join(" · ");
+  document.getElementById("etf-ratios-nota").textContent =
+    `Fuente: worldperatio (P/E de 12 meses, mensual). Series: ${series}. Clic en un cociente para verlo en el gráfico. `
+    + `Semáforo de dos ventanas, ${pr.semaforo_estado}. VIG no tiene historia del P/E, así que no se inventa.`;
+  renderRatioChart();
+}
+
+document.getElementById("etf-ratios-body").addEventListener("click", (e) => {
+  const fila = e.target.closest("tr[data-ratio]");
+  if (!fila) return;
+  etfRatioSel = fila.dataset.ratio;
+  renderRatiosEtf();
+});
+
+// Una serie (el cociente) + sus referencias: promedio de 20 años con la banda
+// de ±umbral σ y el promedio de 10 años. Sin leyenda: las referencias llevan
+// rótulo directo al final. Tooltip con el mes y el valor al pasar el mouse.
+function renderRatioChart() {
+  const svg = document.getElementById("etf-ratio-chart");
+  const r = (etfRatios?.ratios ?? []).find((x) => claveRatio(x) === etfRatioSel);
+  if (!r || !r.serie?.length) { svg.innerHTML = ""; return; }
+  const W = 1100, H = 320, padL = 46, padR = 110, padT = 26, padB = 30;
+  const pts = r.serie;
+  const k = etfRatios.parametros.umbral_sigma;
+  const banda = [r.promedio_20 - k * r.desvio_20, r.promedio_20 + k * r.desvio_20];
+  const vals = pts.map((p) => p.ratio).concat(banda, [r.promedio_10]);
+  const ey = fronteraEscalaNice(Math.min(...vals), Math.max(...vals), 5);
+  const x = (i) => padL + (i / Math.max(pts.length - 1, 1)) * (W - padL - padR);
+  const y = (v) => H - padB - ((v - ey.ini) / (ey.fin - ey.ini)) * (H - padT - padB);
+  const f1 = (n) => n.toFixed(1);
+  const grillaY = ey.ticks.map((t) => `<line class="frontera-grid" x1="${padL}" y1="${f1(y(t))}" x2="${W - padR}" y2="${f1(y(t))}"></line>`
+    + `<text class="frontera-eje-label" x="${padL - 6}" y="${f1(y(t) + 3)}" text-anchor="end">${fmtNum(t, 2)}</text>`).join("");
+  const anios = [];
+  pts.forEach((p, i) => { if (p.mes.endsWith("-01") && Number(p.mes.slice(0, 4)) % 2 === 0) anios.push(i); });
+  const ejeX = anios.map((i) => `<text class="frontera-eje-label" x="${f1(x(i))}" y="${H - padB + 16}" text-anchor="middle">${pts[i].mes.slice(0, 4)}</text>`).join("");
+  const linea = pts.map((p, i) => `${i ? "L" : "M"}${f1(x(i))},${f1(y(p.ratio))}`).join("");
+  const i10 = Math.max(0, pts.length - etfRatios.parametros.meses_10);
+  const ult = pts.length - 1;
+  const rot = (yy, texto, clase) => `<text class="etf-ref-texto ${clase}" x="${W - padR + 6}" y="${f1(yy + 3)}">${texto}</text>`;
+  // Evita que los rótulos de la derecha se pisen (mínimo 12 px entre sí).
+  const rotulos = [
+    { y: y(r.promedio_20), t: `prom. 20 a ${fmtNum(r.promedio_20, 3)}`, c: "etf-ref-20" },
+    { y: y(r.promedio_10), t: `prom. 10 a ${fmtNum(r.promedio_10, 3)}`, c: "etf-ref-10" },
+    { y: y(pts[ult].ratio), t: `hoy ${fmtNum(pts[ult].ratio, 3)}`, c: "etf-ref-hoy" },
+  ].sort((a, b) => a.y - b.y);
+  for (let i = 1; i < rotulos.length; i++) if (rotulos[i].y - rotulos[i - 1].y < 12) rotulos[i].y = rotulos[i - 1].y + 12;
+  svg.innerHTML = `
+    <text class="frontera-eje-titulo" x="${padL}" y="14">${escapeAttr(r.etf)} ÷ ${escapeAttr(NOMBRE_REF_RATIO[r.referencia] ?? r.referencia)}: cociente de P/E de 12 meses, mensual (${escapeAttr(pts[0].mes)} → ${escapeAttr(pts[ult].mes)})</text>
+    ${grillaY}${ejeX}
+    <rect class="etf-banda" x="${padL}" y="${f1(y(banda[1]))}" width="${W - padL - padR}" height="${f1(Math.max(0, y(banda[0]) - y(banda[1])))}"><title>Banda normal contra 20 años: ±${fmtNum(k, 1)} σ</title></rect>
+    <line class="etf-ref etf-ref-20" x1="${padL}" y1="${f1(y(r.promedio_20))}" x2="${W - padR}" y2="${f1(y(r.promedio_20))}"></line>
+    <line class="etf-ref etf-ref-10" x1="${f1(x(i10))}" y1="${f1(y(r.promedio_10))}" x2="${W - padR}" y2="${f1(y(r.promedio_10))}"></line>
+    <path class="frontera-linea" d="${linea}"></path>
+    <circle class="frontera-pt-actual" cx="${f1(x(ult))}" cy="${f1(y(pts[ult].ratio))}" r="4.5"></circle>
+    ${rotulos.map((o) => rot(o.y, o.t, o.c)).join("")}
+    <line class="etf-cursor hidden" id="etf-ratio-cursor" x1="0" y1="${padT}" x2="0" y2="${H - padB}"></line>
+    <rect class="etf-hit" x="${padL}" y="${padT}" width="${W - padL - padR}" height="${H - padT - padB}"></rect>`;
+  const hit = svg.querySelector(".etf-hit");
+  const cursor = svg.querySelector("#etf-ratio-cursor");
+  const tip = document.getElementById("etf-ratio-tooltip");
+  hit.addEventListener("mousemove", (ev) => {
+    const caja = svg.getBoundingClientRect();
+    const vx = ((ev.clientX - caja.left) / caja.width) * W;
+    const i = Math.round(((vx - padL) / (W - padL - padR)) * (pts.length - 1));
+    const p = pts[Math.min(Math.max(i, 0), ult)];
+    const px = x(Math.min(Math.max(i, 0), ult));
+    cursor.setAttribute("x1", px); cursor.setAttribute("x2", px); cursor.classList.remove("hidden");
+    tip.innerHTML = `<strong>${escapeAttr(p.mes)}</strong> · ${fmtNum(p.ratio, 3)}`;
+    tip.classList.remove("hidden");
+    const cont = svg.parentElement.getBoundingClientRect();
+    tip.style.left = `${ev.clientX - cont.left + 12}px`;
+    tip.style.top = `${caja.top - cont.top + (y(p.ratio) / H) * caja.height - 28}px`;
+  });
+  hit.addEventListener("mouseleave", () => { cursor.classList.add("hidden"); tip.classList.add("hidden"); });
+}
+
+// ---- Riesgo de ETF contra ACWI --------------------------------------------------
+
+const COLUMNAS_RIESGO_ETF = [
+  ["beta", "Beta", 2], ["correlacion", "Correl.", 2], ["captura_baja_pct", "Captura baja", 0],
+  ["captura_alza_pct", "Captura alza", 0], ["retorno_anual_pct", "Retorno anual", 1], ["volatilidad_pct", "Volatilidad", 1],
+];
+
+function renderRiesgoEtf() {
+  const e = riesgoRvData?.etf;
+  const head = document.getElementById("riesgo-etf-head");
+  const body = document.getElementById("riesgo-etf-body");
+  if (!e) return;
+  if (e.error) {
+    document.getElementById("riesgo-etf-subtitulo").textContent = "No se pudo calcular el riesgo de los ETF.";
+    body.innerHTML = `<tr><td class="acc-ficha-estado-error">${escapeAttr(e.error)}</td></tr>`;
+    return;
+  }
+  const conCartera = document.getElementById("riesgo-etf-cartera").checked;
+  const activos = e.activos.filter((a) => conCartera || a.origen === "watchlist" || a.tipo_instrumento === "etf");
+  const ventanas = e.crisis_ventanas;
+  document.getElementById("riesgo-etf-subtitulo").textContent =
+    `Retornos mensuales en USD con dividendos contra ${e.benchmark} · capturas en los meses en que ${e.benchmark} cae o sube más de ${fmtNum(e.umbral_captura_pct, 0)} %`;
+  head.innerHTML = `<tr><th>Ticker</th><th style="text-align:right">Meses</th>${COLUMNAS_RIESGO_ETF.map(([, n]) => `<th style="text-align:right">${n}</th>`).join("")}`
+    + `<th style="text-align:right" title="Pico a piso con cierres diarios, toda la historia">Caída máx.</th><th style="text-align:right" title="Meses desde el piso hasta volver al pico anterior">Meses a recuperar</th>`
+    + ventanas.map((v) => `<th style="text-align:right" title="${escapeAttr(`${v.desde} → ${v.hasta ?? "hoy"}`)}">${escapeAttr(v.nombre)}</th>`).join("") + `</tr>`;
+  body.innerHTML = activos.map((a) => {
+    const c = a.contra_acwi ?? {};
+    const rol = a.origen === "watchlist" ? (ROL_ETF_UI[a.rol] ?? "") : "Cartera";
+    const crisis = ventanas.map((v) => {
+      const x = a.crisis?.[v.clave];
+      if (!x) return `<td class="eventos-monto acc-tenue">—</td>`;
+      return `<td class="eventos-monto"${x.parcial ? ` title="Parcial: el activo empieza después del inicio de la ventana"` : ""}>${fmtNum(x.caida_pct, 1)}${x.parcial ? "*" : ""}</td>`;
+    }).join("");
+    const recup = a.meses_hasta_recuperar === null || a.meses_hasta_recuperar === undefined ? "—"
+      : `${a.meses_hasta_recuperar}${a.recuperado ? "" : " (sigue abajo)"}`;
+    return `<tr data-ticker="${escapeAttr(a.ticker)}">
+      <td><strong>${escapeAttr(a.ticker)}</strong> <span class="acc-tenue">${escapeAttr(rol)}</span>${a.confianza_baja ? ` <span class="acc-chip acc-chip-sin" title="Menos de ${e.min_meses_confianza} meses de datos">confianza baja</span>` : ""}</td>
+      <td class="eventos-monto">${c.meses ?? "—"}</td>
+      ${COLUMNAS_RIESGO_ETF.map(([k, , dec]) => `<td class="eventos-monto">${fmtNum(c[k], dec)}</td>`).join("")}
+      <td class="eventos-monto">${fmtNum(a.caida_max_pct, 1)}</td>
+      <td class="eventos-monto">${recup}</td>
+      ${crisis}
+    </tr>`;
+  }).join("");
+  document.getElementById("riesgo-etf-nota").textContent =
+    `${e.base} Captura 100 = se mueve igual que ${e.benchmark}; baja < 100 = cae menos. Caídas en %; * = ventana parcial (el activo empieza después). Diagnóstico, no pronóstico.`;
+  renderMatrizEtf(conCartera);
+}
+
+function renderMatrizEtf(conCartera) {
+  const e = riesgoRvData.etf;
+  const m = e.matriz_correlacion;
+  const incluidos = new Set(e.activos.filter((a) => conCartera || a.origen === "watchlist" || a.tipo_instrumento === "etf").map((a) => a.ticker));
+  const idx = m.tickers.map((t, i) => [t, i]).filter(([t]) => incluidos.has(t));
+  document.getElementById("riesgo-etf-matriz").innerHTML = idx.length
+    ? `<div class="acc-tabla-scroll"><table class="acc-heatmap"><thead><tr><th></th>${idx.map(([t]) => `<th>${escapeAttr(t)}</th>`).join("")}</tr></thead><tbody>${
+        idx.map(([ti, i]) => `<tr><th>${escapeAttr(ti)}</th>${idx.map(([tj, j]) => {
+          const v = m.valores[i][j];
+          return `<td class="acc-heatmap-celda" style="background:${colorCorrelacion(v)}" title="${escapeAttr(`${ti} / ${tj}: ${v === null ? "sin datos en común" : fmtNum(v, 2)}`)}">${v === null ? "—" : fmtNum(v, 2)}</td>`;
+        }).join("")}</tr>`).join("")
+      }</tbody></table></div>`
+    : `<div class="acc-tenue">Sin datos.</div>`;
+  document.getElementById("riesgo-etf-matriz-nota").textContent =
+    `Desde ${m.desde} hasta ${m.hasta}, con los meses que cada par tiene en común.`;
+}
+
+document.getElementById("riesgo-etf-cartera").addEventListener("change", renderRiesgoEtf);
+
+async function simularMezclaRv() {
+  const estado = document.getElementById("mezcla-rv-estado");
+  const cont = document.getElementById("mezcla-rv-resultado");
+  const pesos = document.getElementById("mezcla-rv-pesos").value.replace(/\s+/g, "");
+  estado.className = "acc-ficha-estado";
+  estado.textContent = "Calculando...";
+  try {
+    const m = await apiJson(`/api/mezcla-rv?pesos=${encodeURIComponent(pesos)}`);
+    estado.textContent = "";
+    const ventanas = riesgoRvData?.etf?.crisis_ventanas ?? [];
+    const crisis = ventanas.filter((v) => m.crisis?.[v.clave]).map((v) => {
+      const x = m.crisis[v.clave];
+      return `<div class="acc-conc-fila"><span class="acc-conc-nombre acc-conc-sector">${escapeAttr(v.nombre)}</span><span class="acc-conc-val">${fmtNum(x.caida_pct, 1)} %${x.parcial ? "*" : ""}</span></div>`;
+    }).join("");
+    // Decision del usuario (10-12): la misma mezcla medida de dos maneras, lado a lado.
+    const mm = m.mensual ?? {};
+    cont.innerHTML = `
+      <div class="etf-cifras">
+        <div><span class="acc-tenue">Retorno anual</span><strong>${fmtPctAr(m.retorno_anual_pct, 2)}</strong></div>
+        <div><span class="acc-tenue">Meses a recuperar</span><strong>${m.meses_hasta_recuperar ?? "—"}${m.recuperado === false ? " (sigue abajo)" : ""}</strong></div>
+      </div>
+      <table class="eventos-tabla etf-tabla-chica etf-tabla-frecuencia">
+        <thead><tr><th></th>
+          <th style="text-align:right" title="Cierres diarios: pico y piso reales, lo que se ve en la pantalla del broker">Diaria</th>
+          <th style="text-align:right" title="Cierres de fin de mes, solo meses completos: la base del red team y de las fichas">Mensual</th></tr></thead>
+        <tbody>
+          <tr><td>Volatilidad anual</td><td class="eventos-monto">${fmtPctAr(m.volatilidad_pct, 2)}</td><td class="eventos-monto">${fmtPctAr(mm.volatilidad_pct, 2)}</td></tr>
+          <tr><td>Caída máxima</td><td class="eventos-monto">${fmtPctAr(m.caida_max_pct, 2)}</td><td class="eventos-monto">${fmtPctAr(mm.caida_max_pct, 2)}</td></tr>
+        </tbody>
+      </table>
+      <p class="eventos-nota">Caída máxima diaria de ${escapeAttr(m.pico ?? "—")} a ${escapeAttr(m.piso ?? "—")}; mensual de ${escapeAttr(mm.pico ?? "—")} a ${escapeAttr(mm.piso ?? "—")}.</p>
+      <p class="eventos-nota">Misma mezcla, dos maneras de medirla. La <strong>diaria</strong> ve el pico y el piso reales: es lo que mostraría la pantalla del broker en el peor momento. La <strong>mensual</strong> (${mm.meses ?? 0} meses completos, hasta ${escapeAttr(mm.hasta ?? "—")}) es la base del red team y de las fichas: da menos porque el cierre de mes no ve los extremos y los vaivenes de los días de pánico se compensan dentro del mes.</p>
+      <p class="eventos-nota">Ventana común ${escapeAttr(m.desde)} → ${escapeAttr(m.hasta)} (la limita ${escapeAttr(m.limitada_por ?? "—")}).${m.confianza_baja ? " Confianza baja: menos de 36 meses." : ""}</p>
+      <div class="acc-conc-titulo">Caída en cada crisis <span class="acc-tenue">(cierres diarios)</span></div>
+      ${crisis || `<div class="acc-tenue">Ninguna crisis cae dentro de la ventana.</div>`}
+      <p class="eventos-nota">* = la ventana de la crisis empieza antes que la mezcla. Sin comisiones ni brecha CCL/MEP. Diagnóstico, no pronóstico.</p>`;
+  } catch (err) {
+    estado.className = "acc-ficha-estado acc-ficha-estado-error";
+    estado.textContent = err.message;
+    cont.innerHTML = "";
+  }
+}
+
+document.getElementById("mezcla-rv-btn").addEventListener("click", simularMezclaRv);
+
+// ---- Exposición consolidada -----------------------------------------------------
+
+async function cargarExposicionRv() {
+  const estado = document.getElementById("expo-estado");
+  const params = new URLSearchParams();
+  const incluir = document.getElementById("expo-incluir-cartera").checked;
+  const plan = document.getElementById("expo-plan").value.replace(/\s+/g, "");
+  const montoRaw = document.getElementById("expo-monto").value.trim();
+  params.set("incluir_cartera", incluir ? "true" : "false");
+  if (montoRaw !== "") {
+    const monto = parseFloat(montoRaw);
+    if (Number.isNaN(monto) || monto <= 0) { estado.className = "acc-ficha-estado acc-ficha-estado-error"; estado.textContent = "El monto del plan tiene que ser mayor a 0."; return; }
+    if (!plan) { estado.className = "acc-ficha-estado acc-ficha-estado-error"; estado.textContent = "Con monto hace falta el plan (TICKER:%)."; return; }
+    params.set("plan", plan);
+    params.set("monto_plan_usd", String(monto));
+  } else if (!incluir) {
+    estado.className = "acc-ficha-estado acc-ficha-estado-error";
+    estado.textContent = "Elegí la cartera actual, un plan con monto, o las dos cosas.";
+    return;
+  }
+  estado.className = "acc-ficha-estado";
+  estado.textContent = "Calculando...";
+  try {
+    exposicionRvData = await apiJson(`/api/exposicion-rv?${params}`);
+    estado.textContent = "";
+    renderExposicionRv();
+  } catch (err) {
+    estado.className = "acc-ficha-estado acc-ficha-estado-error";
+    estado.textContent = err.message;
+  }
+}
+
+function filaBarra(nombre, pct, escala, tope = null, supera = false, titulo = "") {
+  const barra = tope !== null
+    ? barraConTope(pct, tope, escala, supera, "acc-barra-ancha")
+    : `<span class="acc-barra acc-barra-ancha"><span class="acc-barra-fill" style="width:${Math.min((pct / escala) * 100, 100)}%"></span></span>`;
+  return `<div class="acc-conc-fila"${titulo ? ` title="${escapeAttr(titulo)}"` : ""}>
+      <span class="acc-conc-nombre acc-conc-sector">${escapeAttr(nombre)}</span>${barra}
+      <span class="acc-conc-val${supera ? " acc-ambar-txt" : ""}">${fmtPctAr(pct)}</span></div>`;
+}
+
+function renderExposicionRv() {
+  const x = exposicionRvData;
+  if (!x) return;
+  const p = x.parametros;
+  const origen = [document.getElementById("expo-incluir-cartera").checked ? "cartera actual" : null,
+    p.monto_plan_usd ? `plan por ${fmtUsdEs(p.monto_plan_usd)}` : null].filter(Boolean).join(" + ");
+  document.getElementById("exposicion-rv-subtitulo").innerHTML =
+    `${escapeAttr(origen)} · ${fmtUsdEs(x.total_usd)} · <strong>EE.UU. ${fmtPctAr(x.pct_eeuu)}</strong> · <strong>salud total ${fmtPctAr(x.salud.pct)}</strong> · calculado ${escapeAttr(x.fecha_calculo)}`;
+  const textoAlerta = (a) => (a.tipo === "tope_sector" && a.valor_pct !== undefined
+    ? `${a.sector} pesa ${fmtPctAr(a.valor_pct)} del bloque (tope ${fmtNum(a.tope_pct, 0)} %).`
+    : a.mensaje);
+  const alertas = x.alertas.map((a) => `<div class="acc-alerta acc-alerta-${a.tipo === "tope_sector" ? "alta" : "media"}"><span class="acc-alerta-titulo acc-alerta-titulo-fijo">${escapeAttr(textoAlerta(a))}</span></div>`);
+  const avisos = x.avisos.map((a) => `<div class="frontera-aviso">${escapeAttr(typeof a === "string" ? a : a.mensaje ?? JSON.stringify(a))}</div>`);
+  document.getElementById("exposicion-rv-alertas").innerHTML = alertas.join("") + avisos.join("")
+    || `<div class="acc-tenue">Sin alertas: ningún sector supera el ${fmtNum(p.tope_sector_pct, 0)} % del bloque y el top 3 de XLV está debajo de su tope.</div>`;
+
+  const tope = p.tope_sector_pct;
+  const escalaS = Math.max(tope * 2, ...x.sectores.map((s) => s.pct));
+  document.getElementById("exposicion-rv-sectores").innerHTML = x.sectores.map((s) =>
+    s.es_acciones
+      ? filaBarra(s.sector, s.pct, escalaS, tope, s.supera_tope, `${fmtUsdEs(s.usd)}`)
+      : filaBarra(`${s.sector} (no es acción)`, s.pct, escalaS, null, false, "No cuenta contra el tope de sector")).join("")
+    + `<p class="eventos-nota">La marca vertical es el tope de ${fmtNum(tope, 0)} % del bloque (sección 6 del marco).</p>`;
+  const escalaV = Math.max(...x.salud.por_via.map((v) => v.pct_bloque), 1);
+  document.getElementById("exposicion-rv-salud").innerHTML =
+    x.salud.por_via.map((v) => filaBarra(v.ticker, v.pct_bloque, escalaV, null, false, fmtUsdEs(v.usd))).join("")
+    + `<div class="acc-tenue">Total: ${fmtPctAr(x.salud.pct)} del bloque (${fmtUsdEs(x.salud.usd)})${x.salud.supera_tope ? " — supera el tope" : ""}</div>`;
+  const paises = x.paises.slice(0, 10);
+  const escalaP = Math.max(...paises.map((q) => q.pct), 1);
+  const restoP = x.paises.slice(10).reduce((s, q) => s + q.pct, 0);
+  document.getElementById("exposicion-rv-paises").innerHTML =
+    paises.map((q) => filaBarra(q.pais, q.pct, escalaP, null, false, fmtUsdEs(q.usd))).join("")
+    + (restoP > 0 ? `<div class="acc-tenue">Otros ${x.paises.length - 10} países: ${fmtPctAr(restoP)}</div>` : "");
+  const escalaE = Math.max(...x.top_empresas.map((q) => q.pct), 1);
+  document.getElementById("exposicion-rv-empresas").innerHTML = x.top_empresas.map((q) =>
+    filaBarra(`${q.nombre ?? q.clave}`, q.pct, escalaE, null, false,
+      `${q.clave}: ${q.vias.map((v) => `${v.ticker} ${fmtNum(v.pct_bloque, 2)} %`).join(" + ")}`)
+    + (q.vias.length > 1 ? `<div class="etf-vias">${q.vias.map((v) => `${escapeAttr(v.ticker)} ${fmtNum(v.pct_bloque, 2)} %`).join(" + ")}</div>` : "")).join("");
+
+  document.getElementById("exposicion-rv-componentes").innerHTML = x.componentes.map((c) => {
+    const esFondo = c.n_tenencias !== 1;
+    const comp = c.sin_desglose
+      ? `<span class="acc-tenue">sin desglose</span>`
+      : !esFondo
+      ? `<span class="acc-tenue">acción suelta · país y sector de Yahoo</span>`
+      : `${escapeAttr(c.cobertura ?? "—")}${c.vieja ? ` <span class="acc-ambar-txt" title="Más de ${p.dias_composicion_vieja} días">vieja</span>` : ""} <span class="acc-tenue">${escapeAttr(c.fuente ?? "")} · ${escapeAttr(c.fecha_dato ?? "")}</span>`;
+    return `<tr>
+      <td><strong>${escapeAttr(c.ticker)}</strong></td>
+      <td>${escapeAttr((c.origen ?? []).join(" + "))}</td>
+      <td class="eventos-monto">${fmtUsdEs(c.usd)}</td>
+      <td class="eventos-monto">${fmtPctAr(c.pct_bloque)}</td>
+      <td class="eventos-monto">${fmtPctAr(c.pct_eeuu)}</td>
+      <td class="eventos-monto">${fmtPctAr(c.pct_salud)}</td>
+      <td class="eventos-monto${c.supera_top3 ? " acc-ambar-txt" : ""}">${esFondo && c.n_tenencias ? fmtPctAr(c.top3_pct) + (c.top3_maximo_pct ? ` <span class="acc-tenue">/ ${fmtNum(c.top3_maximo_pct, 0)}</span>` : "") : "—"}</td>
+      <td>${comp}</td>
+    </tr>`;
+  }).join("");
+  document.getElementById("exposicion-rv-nota").textContent =
+    "Cada ETF se abre por dentro con la cartera publicada por su emisor (o el top 10 de Yahoo, marcado «parcial», si el emisor falla); las acciones sueltas cuentan con su país y sector. "
+    + "Oro, bonos y cripto no cuentan contra el tope de sector. Solo lee: no guarda nada.";
+}
+
+document.getElementById("expo-btn").addEventListener("click", cargarExposicionRv);
+
+// ---- Ficha de un ETF (reemplaza la valuación Graham) ---------------------------
+
+async function cargarFichaEtf(ticker) {
+  const cont = document.getElementById("ficha-valuacion-auto");
+  try {
+    const [v, comp] = await Promise.all([
+      apiJson(`/api/valuacion-etf/${encodeURIComponent(ticker)}`),
+      apiJson(`/api/composicion-etf/${encodeURIComponent(ticker)}`).catch((err) => ({ error: err.message })),
+    ]);
+    if (fichaTicker !== ticker) return;
+    fichaEtfDatos = { ticker, valuacion: v, composicion: comp };
+    renderFichaEtf();
+  } catch (err) {
+    cont.innerHTML = `<h3 class="acc-ficha-titulo">Valuación del ETF</h3><div class="acc-ficha-estado-error">${escapeAttr(err.message)}</div>`;
+  }
+}
+
+function bloqueFichaPer(v) {
+  const p = v.per;
+  const r = etfLista?.reglas;
+  const lineaPer = p.per
+    ? `P/E hoy <strong>${fmtNum(p.per.per, 1)}</strong> (${escapeAttr(BASE_PER_UI[p.per.base] ?? p.per.base)}, ${escapeAttr(p.per.fuente)}, ${escapeAttr(p.per.fecha)})`
+    : "Sin lectura del P/E";
+  const lineaProm = p.promedio_20
+    ? `promedio de 20 años <strong>${fmtNum(p.promedio_20.per_promedio, 1)}</strong> (${escapeAttr(p.promedio_20.fuente)}, ${escapeAttr(p.promedio_20.fecha_dato)})`
+    : "sin promedio de 20 años";
+  const refs = (p.referencias ?? []).map((x) =>
+    `<li>Promedio de ${x.anios} años: ${fmtNum(x.per_promedio, 1)} (${escapeAttr(x.fuente)}, ${escapeAttr(x.fecha_dato)})${x.ratio_pct !== null && x.ratio_pct !== undefined ? ` → ${fmtPctAr(x.ratio_pct, 0)}` : ""}${x.fuentes_distintas ? " · fuentes distintas" : ""}</li>`).join("");
+  const avisos = (p.avisos ?? []).map((a) => `<div class="frontera-aviso">${escapeAttr(a.mensaje)}</div>`).join("");
+  const lecturas = (p.lecturas_recientes ?? []).map((l) =>
+    `<li>${escapeAttr(l.fecha)} · ${fmtNum(l.per, 2)} · ${escapeAttr(BASE_PER_UI[l.base] ?? l.base)} · ${escapeAttr(l.fuente)}${l.nota ? ` <span class="acc-tenue">— ${escapeAttr(l.nota)}</span>` : ""}</li>`).join("");
+  const h = p.historia_propia;
+  return `
+    <h3 class="acc-ficha-titulo">P/E contra su promedio de 20 años</h3>
+    <div class="acc-ficha-cab-fila">${chipSemaforoEtf(p.color)} ${p.ratio_pct !== null && p.ratio_pct !== undefined ? `<strong>${fmtPctAr(p.ratio_pct, 0)}</strong> del promedio` : ""}</div>
+    <p>${lineaPer} · ${lineaProm}.</p>
+    ${p.per_limite_verde ? `<p>Verde con P/E hasta <strong>${fmtNum(p.per_limite_verde, 1)}</strong>; rojo por encima de <strong>${fmtNum(p.per_limite_rojo, 1)}</strong>.</p>` : ""}
+    <p class="acc-tenue">${escapeAttr(p.rotulo ?? (r ? r.rotulos.sin_dato : ""))}</p>
+    ${avisos}
+    ${refs ? `<div class="acc-conc-titulo">Referencias (no cambian el color)</div><ul class="etf-lista">${refs}</ul>` : ""}
+    ${lecturas ? `<div class="acc-conc-titulo">Lecturas recientes</div><ul class="etf-lista">${lecturas}</ul>` : ""}
+    <p class="eventos-nota">Historia propia: ${h.lecturas} lectura${h.lecturas === 1 ? "" : "s"}${h.desde ? ` desde ${escapeAttr(h.desde)}` : ""}; el promedio propio reemplaza al de terceros cuando haya ${h.anios_para_promedio_propio} años.</p>
+    <details class="etf-carga">
+      <summary>Cargar a mano un promedio o una lectura del P/E</summary>
+      <div class="acc-ficha-grid2" data-form="etf-promedio">
+        <label class="acc-ficha-campo">Años del promedio
+          <select data-campo="anios"><option value="20">20</option><option value="10">10</option><option value="5">5</option></select></label>
+        <label class="acc-ficha-campo">Base
+          <select data-campo="base"><option value="ttm">12 meses</option><option value="forward">proyectado</option></select></label>
+        ${campoNumero("per_promedio", "P/E promedio", null, "any", 'min="0"')}
+        <label class="acc-ficha-campo">Fuente <input type="text" data-campo="fuente" placeholder="worldperatio, J.P. Morgan..."></label>
+        ${campoFecha("fecha_dato", "Fecha del dato", hoyLocalISO())}
+        <label class="acc-ficha-campo">Nota <input type="text" data-campo="nota"></label>
+      </div>
+      <div class="acc-ficha-acciones"><button type="button" class="rebalanceo-guardar" data-accion="etf-promedio">Guardar promedio</button></div>
+      <div class="acc-ficha-grid2" data-form="etf-lectura">
+        <label class="acc-ficha-campo">Base
+          <select data-campo="base"><option value="ttm">12 meses</option><option value="forward">proyectado</option></select></label>
+        ${campoNumero("per", "P/E leído", null, "any", 'min="0"')}
+        <label class="acc-ficha-campo">Fuente <input type="text" data-campo="fuente" placeholder="worldperatio, emisor..."></label>
+        ${campoFecha("fecha", "Fecha", hoyLocalISO())}
+        <label class="acc-ficha-campo">Nota <input type="text" data-campo="nota"></label>
+      </div>
+      <div class="acc-ficha-acciones"><button type="button" class="rebalanceo-guardar" data-accion="etf-lectura">Guardar lectura</button>
+        <span class="acc-ficha-estado" id="etf-carga-estado"></span></div>
+    </details>`;
+}
+
+function bloqueFichaDividendo(v) {
+  const d = v.dividendo, f = v.fondo ?? {};
+  const anios = (d?.por_anio ?? []).slice(-10).reverse();
+  return `
+    <h3 class="acc-ficha-titulo">Dividendo y fondo</h3>
+    <div class="etf-cifras">
+      <div><span class="acc-tenue">Rendimiento 12 m</span><strong>${fmtPctAr(d?.rendimiento_12m_pct, 2)}</strong></div>
+      <div><span class="acc-tenue">Crecimiento 5 a / 10 a</span><strong>${fmtPctAr(d?.crecimiento_compuesto_5a_pct, 1)} / ${fmtPctAr(d?.crecimiento_compuesto_10a_pct, 1)}</strong></div>
+      <div><span class="acc-tenue">Costo anual</span><strong>${fmtPctAr(f.expense_ratio_pct, 2)}</strong></div>
+      <div><span class="acc-tenue">Patrimonio</span><strong>${fmtUsdGrande(f.patrimonio_usd)}</strong></div>
+    </div>
+    <p class="eventos-nota">${d ? `${fmtUsdAr(d.dividendos_12m_usd)} por cuota en ${d.pagos_12m} pago${d.pagos_12m === 1 ? "" : "s"} de los últimos 12 meses, sobre un cierre de ${fmtUsdAr(d.cierre_usd)} (${escapeAttr(d.fecha_cierre ?? "—")}). ` : ""}Fondo: ${escapeAttr(f.familia ?? "—")} · ${escapeAttr(f.categoria ?? "—")} · desde ${escapeAttr(f.fecha_inicio ?? "—")} · ${escapeAttr(f.fuente ?? "—")} ${escapeAttr(f.fecha ?? "")}.</p>
+    ${anios.length ? `<table class="eventos-tabla etf-tabla-chica"><thead><tr><th>Año</th><th style="text-align:right">Dividendo por cuota</th><th style="text-align:right">Crecimiento</th></tr></thead><tbody>${
+      anios.map((a) => `<tr><td>${a.anio}${a.parcial ? " <span class=\"acc-tenue\">(en curso)</span>" : ""}</td><td class="eventos-monto">${fmtUsdAr(a.dividendo_usd)}</td><td class="eventos-monto">${fmtPctAr(a.crecimiento_pct, 1)}</td></tr>`).join("")
+    }</tbody></table>` : `<div class="acc-tenue">No paga dividendos o no hay registro.</div>`}`;
+}
+
+function bloqueFichaComposicion(c) {
+  if (!c || c.error) return `<h3 class="acc-ficha-titulo">Composición</h3><div class="acc-tenue">${escapeAttr(c?.error ?? "Sin composición cargada.")}</div>`;
+  const escalaT = Math.max(...c.top10.map((x) => x.pct), 1);
+  const escalaP = Math.max(...c.paises.map((x) => x.pct), 1);
+  const escalaS = Math.max(...c.sectores.map((x) => x.pct), 1);
+  return `
+    <h3 class="acc-ficha-titulo">Composición</h3>
+    <p class="eventos-nota">${escapeAttr(c.fuente)} · cobertura ${escapeAttr(c.cobertura)} · ${c.n_tenencias} tenencias · al ${escapeAttr(c.fecha_dato)}${c.vieja ? ` <span class="acc-ambar-txt">(vieja: ${c.dias} días)</span>` : ""}${c.nota ? ` · ${escapeAttr(c.nota)}` : ""}</p>
+    <div class="etf-cifras">
+      <div><span class="acc-tenue">EE.UU.</span><strong>${fmtPctAr(c.pct_eeuu)}</strong></div>
+      <div><span class="acc-tenue">Salud</span><strong>${fmtPctAr(c.pct_salud)}</strong></div>
+      <div><span class="acc-tenue">Top 3${c.top3_maximo_pct ? ` (tope ${fmtNum(c.top3_maximo_pct, 0)} %)` : ""}</span><strong class="${c.supera_top3 ? "acc-ambar-txt" : ""}">${fmtPctAr(c.top3_pct)}</strong></div>
+      <div><span class="acc-tenue">Top 10</span><strong>${fmtPctAr(c.top10_pct)}</strong></div>
+    </div>
+    <div class="acc-conc-titulo">10 mayores posiciones</div>
+    ${c.top10.map((x) => filaBarra(x.nombre ?? x.clave, x.pct, escalaT, null, false, x.clave)).join("")}
+    <div class="acc-conc-titulo acc-conc-titulo-sep">Por país</div>
+    ${c.paises.slice(0, 8).map((x) => filaBarra(x.pais, x.pct, escalaP)).join("")}
+    ${c.paises.length > 8 ? `<div class="acc-tenue">y ${c.paises.length - 8} países más</div>` : ""}
+    <div class="acc-conc-titulo acc-conc-titulo-sep">Por sector</div>
+    ${c.sectores.map((x) => filaBarra(x.sector, x.pct, escalaS)).join("")}`;
+}
+
+function bloqueFichaRiesgo(ticker) {
+  const e = riesgoRvData?.etf;
+  const a = e?.activos?.find((x) => x.ticker === ticker);
+  if (!a || a.sin_datos) return `<h3 class="acc-ficha-titulo">Riesgo contra ACWI</h3><div class="acc-tenue">Sin serie de precios suficiente.</div>`;
+  const c = a.contra_acwi ?? {};
+  const crisis = e.crisis_ventanas.filter((v) => a.crisis?.[v.clave]).map((v) =>
+    `<div class="acc-conc-fila"><span class="acc-conc-nombre acc-conc-sector">${escapeAttr(v.nombre)}</span><span class="acc-conc-val">${fmtNum(a.crisis[v.clave].caida_pct, 1)} %${a.crisis[v.clave].parcial ? "*" : ""}</span></div>`).join("");
+  return `
+    <h3 class="acc-ficha-titulo">Riesgo contra ${escapeAttr(e.benchmark)}</h3>
+    ${a.confianza_baja ? `<div class="frontera-aviso">Confianza baja: menos de ${e.min_meses_confianza} meses de datos.</div>` : ""}
+    <div class="etf-cifras">
+      <div><span class="acc-tenue">Beta / correlación</span><strong>${fmtNum(c.beta, 2)} / ${fmtNum(c.correlacion, 2)}</strong></div>
+      <div><span class="acc-tenue">Captura baja / alza</span><strong>${fmtNum(c.captura_baja_pct, 0)} / ${fmtNum(c.captura_alza_pct, 0)}</strong></div>
+      <div><span class="acc-tenue">Retorno / volatilidad</span><strong>${fmtPctAr(c.retorno_anual_pct)} / ${fmtPctAr(c.volatilidad_pct)}</strong></div>
+      <div><span class="acc-tenue">Caída máxima</span><strong>${fmtPctAr(a.caida_max_pct)}</strong></div>
+    </div>
+    <p class="eventos-nota">${c.meses ?? 0} meses (${escapeAttr(c.desde ?? "—")} → ${escapeAttr(c.hasta ?? "—")}). Caída máxima de ${escapeAttr(a.pico ?? "—")} a ${escapeAttr(a.piso ?? "—")}; ${a.meses_hasta_recuperar ?? "—"} meses ${a.recuperado ? "hasta recuperar el pico" : "y todavía no recuperó"}.</p>
+    <div class="acc-conc-titulo">Caída en cada crisis</div>
+    ${crisis || `<div class="acc-tenue">Empieza después de todas las ventanas.</div>`}`;
+}
+
+function renderFichaEtf() {
+  const d = fichaEtfDatos;
+  if (!d || d.ticker !== fichaTicker) return;
+  // Izquierda: de qué está hecho; derecha: precio (P/E), dividendo, costo y riesgo.
+  const izq = document.getElementById("ficha-etf-izq");
+  izq.innerHTML = `<div class="etf-ficha-bloque">${bloqueFichaComposicion(d.composicion)}</div>`;
+  izq.classList.remove("hidden");
+  document.getElementById("ficha-valuacion-auto").innerHTML =
+    `<div class="etf-ficha-bloque">${bloqueFichaPer(d.valuacion)}</div>`
+    + `<div class="etf-ficha-bloque">${bloqueFichaDividendo(d.valuacion)}</div>`
+    + `<div class="etf-ficha-bloque">${bloqueFichaCosto(d.ticker)}</div>`
+    + `<div class="etf-ficha-bloque">${bloqueFichaRiesgo(d.ticker)}</div>`;
+}
+
+async function guardarCargaEtf(tipo) {
+  const estado = document.getElementById("etf-carga-estado");
+  const c = recolectarCampos(document.querySelector(`[data-form="etf-${tipo}"]`));
+  estado.className = "acc-ficha-estado";
+  try {
+    if (!c.fuente) throw new Error("Poné la fuente.");
+    let cuerpo;
+    if (tipo === "promedio") {
+      if (c.per_promedio === null || Number.isNaN(c.per_promedio) || !c.fecha_dato) throw new Error("Completá el P/E promedio y la fecha.");
+      cuerpo = { ticker: fichaTicker, anios: Number(c.anios), base: c.base, per_promedio: c.per_promedio, fuente: c.fuente, fecha_dato: c.fecha_dato, nota: c.nota };
+    } else {
+      if (c.per === null || Number.isNaN(c.per) || !c.fecha) throw new Error("Completá el P/E y la fecha.");
+      cuerpo = { ticker: fichaTicker, base: c.base, per: c.per, fuente: c.fuente, fecha: c.fecha, nota: c.nota };
+    }
+    estado.textContent = "Guardando...";
+    const ticker = fichaTicker;
+    const v = await apiJson(`/api/valuacion-etf/${tipo}`, "POST", cuerpo);
+    etfLista = await apiJson("/api/valuacion-etf").catch((err) => ({ error: err.message }));
+    renderEtfRv();
+    if (fichaTicker !== ticker) return;
+    fichaEtfDatos.valuacion = v;
+    renderFichaEtf();
+    const nuevo = document.getElementById("etf-carga-estado");
+    if (nuevo) nuevo.textContent = "Guardado ✓";
+  } catch (err) {
+    estado.className = "acc-ficha-estado acc-ficha-estado-error";
+    estado.textContent = err.message;
+  }
 }
 
 // ---- Frontera eficiente de RV (Epica 19, Fase 5, 2026-09-23) --------------
@@ -6897,6 +7716,7 @@ const PANELES_ABIERTOS_DEFECTO = new Set([
   "panel-bonos-categorias", "panel-bonos-sensibilidad", "panel-rotacion", "panel-calendario", "panel-breakeven", "panel-tesis-bonos",
   // Acciones
   "panel-tenencias-rv", "panel-cubetas-rv", "panel-alertas-rv", "panel-rebalanceo", "panel-concentracion-rv", "panel-tesis-acciones",
+  "panel-etf-rv", // Ticket ETF, Fase 5: valuacion de las candidatas del tramo 1
 ]);
 const NO_PLEGABLES = new Set(["ficha-rv"]); // se abre por codigo al elegir un ticker
 

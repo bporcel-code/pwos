@@ -4697,3 +4697,43 @@ body.modo-demo #lt-nuevo-btn {
 @media (max-width: 380px) {
   .eventos-tabla.metas-tabla thead th, .eventos-tabla.metas-tabla tbody td { padding: 5px 1px; font-size: 10.5px; }
 }
+
+/* ---- ETF (ticket «Adaptar la solapa Acciones para ETF», Fase 5, 2026-12-10) ----
+   Una serie por gráfico (el cociente) con referencias rotuladas al final:
+   sin leyenda. Texto siempre en tokens de texto; el color va en las marcas. */
+#panel-etf-rv { position: relative; }
+.etf-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; color: var(--text-secondary); margin: 2px 0 8px; cursor: pointer; }
+.eventos-tabla tr.etf-fila { cursor: pointer; }
+.etf-banda { fill: color-mix(in srgb, var(--text-secondary) 12%, transparent); }
+.etf-ref { stroke: var(--text-secondary); stroke-width: 1.2; fill: none; }
+.etf-ref-20 { stroke-dasharray: 6 4; }
+.etf-ref-10 { stroke-dasharray: 2 3; }
+.etf-ref-texto { fill: var(--text-secondary); font-size: 10.5px; font-weight: 600; stroke: none; }
+.etf-ref-texto.etf-ref-hoy { fill: var(--text-primary); }
+.etf-cursor { stroke: var(--text-secondary); stroke-width: 1; }
+.etf-cursor.hidden { display: none; }
+.etf-hit { fill: transparent; cursor: crosshair; }
+.etf-tooltip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; font-size: 12.5px; color: var(--text-primary); white-space: nowrap; z-index: 5; }
+.etf-cifras { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin: 8px 0; }
+.etf-cifras > div { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
+.etf-cifras strong { font-size: 15px; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.etf-vias { font-size: 12px; color: var(--text-secondary); margin: -2px 0 4px 2px; }
+.etf-lista { margin: 4px 0 8px 18px; padding: 0; font-size: 13px; }
+.etf-lista li { margin: 2px 0; }
+.etf-carga { margin: 8px 0; }
+.etf-carga summary { cursor: pointer; color: var(--text-secondary); font-size: 13.5px; }
+.etf-carga .acc-ficha-grid2 { margin-top: 8px; }
+.etf-tabla-chica { max-width: 420px; }
+.etf-tabla-riesgo th, .etf-tabla-riesgo td { white-space: nowrap; }
+.etf-ficha-bloque { margin-bottom: 18px; }
+.etf-ficha-bloque p { margin: 4px 0; font-size: 13.5px; }
+.etf-mezcla-form input[type="text"], .etf-expo-form input[type="text"] { width: 230px; }
+.etf-expo-form label:first-child { flex-direction: row; align-items: center; gap: 6px; }
+.etf-expo-form input[type="checkbox"] { width: auto; }
+#exposicion-rv-salud .acc-tenue { font-size: 13px; }
+#exposicion-rv-alertas > .acc-tenue { font-size: 13.5px; margin-bottom: 8px; }
+.etf-tabla-frecuencia { margin: 4px 0 6px; }
+.etf-costo-form { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 6px 0 8px; }
+.etf-costo-form input { width: 110px; }
+.etf-tabla-costo { width: 100%; }
+.etf-tabla-costo td:first-child { white-space: nowrap; }

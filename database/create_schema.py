@@ -935,16 +935,23 @@ TABLES = [
             nombre          TEXT NOT NULL CHECK (length(trim(nombre)) > 0),
             fuente          TEXT,
             frecuencia      TEXT,
-            direccion       TEXT NOT NULL CHECK (direccion IN ('mayor_es_mejor', 'menor_es_mejor')),
+            direccion       TEXT NOT NULL CHECK (direccion IN ('mayor_es_mejor', 'menor_es_mejor', 'rango')),
             umbral_verde    REAL NOT NULL,
             umbral_rojo     REAL NOT NULL,
+            umbral_verde_alto REAL,
+            umbral_rojo_alto  REAL,
+            clave_auto      TEXT CHECK (clave_auto IS NULL OR length(trim(clave_auto)) > 0),
             activo          INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0, 1)),
             creado_en       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             actualizado_en  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE (activo_id, nombre),
             CHECK (
-                (direccion = 'mayor_es_mejor' AND umbral_verde > umbral_rojo)
-                OR (direccion = 'menor_es_mejor' AND umbral_verde < umbral_rojo)
+                (direccion = 'mayor_es_mejor' AND umbral_verde > umbral_rojo
+                    AND umbral_verde_alto IS NULL AND umbral_rojo_alto IS NULL)
+                OR (direccion = 'menor_es_mejor' AND umbral_verde < umbral_rojo
+                    AND umbral_verde_alto IS NULL AND umbral_rojo_alto IS NULL)
+                OR (direccion = 'rango' AND umbral_rojo < umbral_verde
+                    AND umbral_verde < umbral_verde_alto AND umbral_verde_alto < umbral_rojo_alto)
             ),
             FOREIGN KEY (activo_id) REFERENCES activos (id) ON DELETE CASCADE
         );
@@ -957,7 +964,13 @@ TABLES = [
         "con CHECK (umbrales invertidos darian semaforos al reves en "
         "silencio). FK a `activos` con ON DELETE CASCADE. Semaforo de la "
         "posicion = el peor estado entre sus indicadores activos (gris si "
-        "no tiene). CRUD en indicadores_rv.py.",
+        "no tiene). CRUD en indicadores_rv.py. v2.80 (2026-12-11, "
+        "migrar_v280_tesis_indicadores.py; ticket ETF, Fase 6b): direccion "
+        "'rango' (zona normal con limites de los dos lados: verde entre "
+        "umbral_verde y umbral_verde_alto, rojo en umbral_rojo o menos y en "
+        "umbral_rojo_alto o mas, amarillo entre medio; los *_alto solo "
+        "existen en un rango) y `clave_auto` (si tiene valor, el indicador "
+        "lo lee solo lectura_auto_tesis.py; ver su catalogo de claves).",
     ),
     (
         "tesis_indicadores_historial",
@@ -1036,13 +1049,17 @@ TABLES = [
             cubeta_sugerida   TEXT CHECK (cubeta_sugerida IS NULL OR cubeta_sugerida IN ('valor_puro', 'calidad', 'mayor_riesgo')),
             notas             TEXT,
             agregada_en       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            ratio_cedear      REAL CHECK (ratio_cedear IS NULL OR ratio_cedear > 0)
+            ratio_cedear      REAL CHECK (ratio_cedear IS NULL OR ratio_cedear > 0),
+            rol               TEXT NOT NULL DEFAULT 'candidata' CHECK (rol IN ('candidata', 'referencia'))
         );
         """,
         "v2.33 (2026-09-21, Fase 3): candidatas a comprar que NO estan en "
         "cartera. `ticker` = simbolo de Yahoo tal cual ('BKNG', "
         "'YPFD.BA'). `ratio_cedear` NULL a proposito: hoy no existe ese "
-        "dato en ninguna parte del schema (queda 'sin verificar').",
+        "dato en ninguna parte del schema (queda 'sin verificar'). "
+        "v2.75 (2026-12-09, migrar_v275_etf_series.py): `rol` -- "
+        "'candidata' (se evalua para comprar, puede tener tesis) o "
+        "'referencia' (solo para comparar, sin tesis; fuera del screener).",
     ),
     (
         "precios_candidatas",
@@ -1073,6 +1090,176 @@ TABLES = [
         "locales de cartera NO entran aca: su historial en ARS ya esta en "
         "`precios` desde 2023, se convierte a USD con el MEP historico al "
         "vuelo, sin necesitar cache.",
+    ),
+    (
+        "dividendos_rv",
+        """
+        CREATE TABLE dividendos_rv (
+            ticker          TEXT NOT NULL CHECK (length(trim(ticker)) > 0),
+            fecha_ex        DATE NOT NULL,
+            monto_usd       REAL NOT NULL CHECK (monto_usd > 0),
+            fuente          TEXT NOT NULL,
+            actualizado_en  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (ticker, fecha_ex)
+        );
+        """,
+        "v2.75 (2026-12-09, migrar_v275_etf_series.py; ticket de ETF). "
+        "Dividendo pagado por cuota en USD, por fecha ex (yfinance), del "
+        "mismo universo que `precios_candidatas` (subyacentes de los "
+        "CEDEARs en cartera + watchlist; sin acciones locales). Se rearma "
+        "desde la fuente con `cargar_precios_rv.py`.",
+    ),
+    (
+        "per_etf_lecturas",
+        """
+        CREATE TABLE per_etf_lecturas (
+            ticker      TEXT NOT NULL CHECK (length(trim(ticker)) > 0),
+            fecha       DATE NOT NULL,
+            base        TEXT NOT NULL CHECK (base IN ('ttm', 'forward')),
+            fuente      TEXT NOT NULL CHECK (length(trim(fuente)) > 0),
+            per         REAL NOT NULL CHECK (per > 0),
+            nota        TEXT,
+            cargado_en  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (ticker, fecha, base, fuente)
+        );
+        """,
+        "v2.76 (2026-12-09, migrar_v276_valuacion_etf.py; ticket de ETF, "
+        "Fase 3). Cada lectura del P/E de un ETF con fecha, base ('ttm' / "
+        "'forward') y fuente: la historia propia (job semanal, fuente "
+        "'yfinance') y las de terceros cargadas a mano. Ver "
+        "valuacion_etf.py.",
+    ),
+    (
+        "per_etf_promedios",
+        """
+        CREATE TABLE per_etf_promedios (
+            ticker        TEXT NOT NULL CHECK (length(trim(ticker)) > 0),
+            anios         INTEGER NOT NULL CHECK (anios IN (5, 10, 20)),
+            base          TEXT NOT NULL CHECK (base IN ('ttm', 'forward')),
+            fuente        TEXT NOT NULL CHECK (length(trim(fuente)) > 0),
+            fecha_dato    DATE NOT NULL,
+            per_promedio  REAL NOT NULL CHECK (per_promedio > 0),
+            nota          TEXT,
+            cargado_en    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (ticker, anios, base, fuente, fecha_dato)
+        );
+        """,
+        "v2.76. Promedio de 5, 10 o 20 anios del P/E de un ETF, cargado a "
+        "mano con fuente y fecha; cada carga es una fila nueva y vale la "
+        "mas reciente por (ticker, anios, base). El semaforo va contra el "
+        "de 20 anios (decision del usuario del 09-12).",
+    ),
+    (
+        "datos_etf_semanal",
+        """
+        CREATE TABLE datos_etf_semanal (
+            ticker             TEXT NOT NULL CHECK (length(trim(ticker)) > 0),
+            fecha              DATE NOT NULL,
+            expense_ratio_pct  REAL CHECK (expense_ratio_pct IS NULL OR expense_ratio_pct >= 0),
+            patrimonio_usd     REAL CHECK (patrimonio_usd IS NULL OR patrimonio_usd > 0),
+            yield_fuente_pct   REAL CHECK (yield_fuente_pct IS NULL OR yield_fuente_pct >= 0),
+            nav_usd            REAL CHECK (nav_usd IS NULL OR nav_usd > 0),
+            categoria          TEXT,
+            familia            TEXT,
+            fecha_inicio       DATE,
+            fuente             TEXT NOT NULL,
+            actualizado_en     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (ticker, fecha)
+        );
+        """,
+        "v2.76. Costo anual, patrimonio, rendimiento por dividendo de la "
+        "fuente, categoria, familia y fecha de inicio de cada ETF, una fila "
+        "por semana (cargar_valuacion_etf.py).",
+    ),
+    (
+        "composicion_etf_cabecera",
+        """
+        CREATE TABLE composicion_etf_cabecera (
+            ticker              TEXT PRIMARY KEY CHECK (length(trim(ticker)) > 0),
+            fecha_dato          DATE NOT NULL,
+            fuente              TEXT NOT NULL CHECK (length(trim(fuente)) > 0),
+            cobertura           TEXT NOT NULL CHECK (cobertura IN ('completa', 'parcial')),
+            n_tenencias         INTEGER NOT NULL CHECK (n_tenencias >= 0),
+            peso_tenencias_pct  REAL,
+            nota                TEXT,
+            actualizado_en      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        """,
+        "v2.77 (2026-12-09, migrar_v277_composicion_etf.py; ticket de ETF, "
+        "Fase 4). Una fila por componente del bloque de acciones (ETF de la "
+        "watchlist o la cartera, y cada accion/CEDEAR de la cartera): "
+        "fecha, fuente y cobertura ('completa' o 'parcial' = top 10 de "
+        "yfinance si falla el emisor). Ultima foto; se rearma con "
+        "cargar_composicion_etf.py.",
+    ),
+    (
+        "composicion_etf",
+        """
+        CREATE TABLE composicion_etf (
+            ticker    TEXT NOT NULL REFERENCES composicion_etf_cabecera(ticker) ON DELETE CASCADE,
+            tipo      TEXT NOT NULL CHECK (tipo IN ('tenencia', 'sector', 'pais')),
+            clave     TEXT NOT NULL CHECK (length(trim(clave)) > 0),
+            nombre    TEXT,
+            peso_pct  REAL NOT NULL,
+            PRIMARY KEY (ticker, tipo, clave)
+        );
+        """,
+        "v2.77. Filas de la composicion: 'tenencia' (empresa y peso), "
+        "'sector' y 'pais', en %. Solo la ultima foto de cada ticker (ver "
+        "exposicion_rv.py).",
+    ),
+    (
+        "per_etf_historia",
+        """
+        CREATE TABLE per_etf_historia (
+            ticker          TEXT NOT NULL CHECK (length(trim(ticker)) > 0),
+            mes             TEXT NOT NULL CHECK (mes GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]'),
+            base            TEXT NOT NULL CHECK (base IN ('ttm', 'forward')),
+            fuente          TEXT NOT NULL CHECK (length(trim(fuente)) > 0),
+            serie           TEXT NOT NULL CHECK (length(trim(serie)) > 0),
+            per             REAL NOT NULL,
+            descartado      TEXT,
+            actualizado_en  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (ticker, mes, base, fuente)
+        );
+        """,
+        "v2.78 (2026-12-10, migrar_v278_per_historia.py; ratios historicos "
+        "de valuacion). P/E mensual de cada ETF o del indice que replica "
+        "(`serie` dice que mide: VT para ACWI, el indice S&P 500 para SPY); "
+        "`descartado` = motivo de un dato roto, que no entra en los calculos. "
+        "Se llena con cargar_per_historia.py (ver ratios_valuacion.py).",
+    ),
+    (
+        "liquidez_cedear",
+        """
+        CREATE TABLE liquidez_cedear (
+            fecha              DATE NOT NULL,
+            ticker             TEXT NOT NULL CHECK (length(trim(ticker)) > 0),
+            segmento           TEXT NOT NULL CHECK (segmento IN ('ARS', 'USD')),
+            especie            TEXT NOT NULL CHECK (length(trim(especie)) > 0),
+            hora_dato          TEXT NOT NULL,
+            bid                REAL,
+            ask                REAL,
+            ultimo             REAL,
+            spread_pct         REAL,
+            volumen_nominales  REAL,
+            monto_usd          REAL,
+            prima_pct          REAL,
+            mep                REAL NOT NULL CHECK (mep > 0),
+            ccl                REAL,
+            estado             TEXT NOT NULL,
+            actualizado_en     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (fecha, ticker, segmento)
+        );
+        """,
+        "v2.79 (2026-12-10, migrar_v279_liquidez_cedear.py; ticket ETF, Fase "
+        "6a). Una foto por dia en horario de rueda de cada CEDEAR de la "
+        "watchlist y la cartera, por segmento (ARS = pesos, USD = especie D): "
+        "puntas, spread % sobre el precio medio, volumen acumulado del dia en "
+        "nominales y en USD, prima contra NY al cable (cedear_moneda) y el "
+        "estado de esa evaluacion. Registrar dos veces el mismo dia reemplaza. "
+        "Se llena con registrar_liquidez_cedear.py; promedios de 20 ruedas en "
+        "liquidez_cedear.promedios (costo_acceso_etf.py).",
     ),
     (
         "simulaciones_compra_rv",

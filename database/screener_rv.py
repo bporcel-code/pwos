@@ -89,7 +89,9 @@ def screener(con, tenencias: dict) -> dict:
             sector_pct[s] = sector_pct.get(s, 0.0) + p["pct_rv"]
 
     entradas = [(t, "cartera", p["tipo"], p["cubeta"], tesis.get(t), p) for t, p in posiciones.items()]
-    for t, cubeta_sug, nombre in con.execute("SELECT ticker, cubeta_sugerida, nombre FROM watchlist_rv ORDER BY ticker;"):
+    # las referencias (v2.75: SPY, VT...) solo se comparan: no entran al screener
+    for t, cubeta_sug, nombre in con.execute("SELECT ticker, cubeta_sugerida, nombre FROM watchlist_rv "
+                                             "WHERE rol = 'candidata' ORDER BY ticker;"):
         if t not in posiciones:
             entradas.append((t, "watchlist", _tipo_de_candidata(t), cubeta_sug, None, None))
 

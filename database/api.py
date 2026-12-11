@@ -121,10 +121,17 @@ from frontera_rv import (
 from tenencias_rv import tenencias_rv, composicion_rv, obtener_tesis_rv
 from parametros_rv import listar_parametros, actualizar_parametro, leer_parametros
 import cedear_moneda
+import costo_acceso_etf
+import liquidez_cedear
 import cedear_caro_barato
 from dry_run_precios import obtener_mep, obtener_ccl
 import indicadores_rv
+import lectura_auto_tesis
 import watchlist_rv
+import riesgo_etf
+import valuacion_etf
+import exposicion_rv
+import ratios_valuacion
 from screener_rv import screener, valuacion_de_ticker
 import simulador_rv
 from valorizacion import categoria_activo, RENTA_FIJA, RENTA_VARIABLE
@@ -1415,7 +1422,78 @@ def riesgo_rv_endpoint():
     try:
         t = tenencias_rv(con, r["mep"], r["ccl"], bruto)
         pesos = {p["ticker"]: p["pct_rv"] / 100 for p in t["posiciones"]}
-        return analisis_riesgo_rv(con, pesos)
+        salida = analisis_riesgo_rv(con, pesos)
+        # Ticket ETF, Fase 2 (2026-12-09): bloque mensual contra ACWI para la
+        # watchlist y los CEDEARs en cartera (riesgo_etf.py). Si falla, el resto
+        # de la solapa sigue andando y el error queda a la vista.
+        try:
+            salida["etf"] = riesgo_etf.analisis_etf(con)
+        except Exception as e:  # noqa: BLE001
+            salida["etf"] = {"error": f"{type(e).__name__}: {e}"}
+        return salida
+    finally:
+        con.close()
+
+
+@app.get("/api/mezcla-rv")
+def mezcla_rv_endpoint(
+    pesos: str = Query(..., description="TICKER:PESO separados por coma, en %, que sumen 100. Ej.: ACWI:50,VIG:25,EFA:15,XLV:10"),
+    desde: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+):
+    """Ticket ETF, Fase 2 (2026-12-09): simulador de mezclas con cierres
+    diarios en USD ajustados, rebalanceo mensual y ventana comun a todos los
+    componentes (riesgo_etf.simular_mezcla). Calculo al vuelo, no guarda nada.
+    Diagnostico, no pronostico."""
+    con = _conectar()
+    try:
+        try:
+            return riesgo_etf.mezcla(con, riesgo_etf.parsear_pesos(pesos), desde)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+    finally:
+        con.close()
+
+
+@app.get("/api/exposicion-rv")
+def exposicion_rv_endpoint(
+    plan: str | None = Query(None, description="TICKER:PESO en %, que sumen 100. Ej.: ACWI:50,VIG:25,EFA:15,XLV:10"),
+    monto_plan_usd: float | None = Query(None, gt=0),
+    incluir_cartera: bool = Query(True),
+):
+    """Ticket ETF, Fase 4 (v2.77): exposicion consolidada del bloque de acciones
+    -- cada ETF abierto por dentro (composicion_etf) mas las acciones sueltas:
+    % por pais (EE.UU.) y por sector (salud total con el detalle por via), las
+    10 mayores empresas sumando todas las vias y alertas (sector > tope de
+    parametros_rv; top 3 de XLV > 40 %). Cartera actual y/o un plan
+    (pesos x monto). Solo lee."""
+    cartera = None
+    if incluir_cartera:
+        r = resumen()
+        bruto = r["patrimonio_total"] + r["total_pasivos"]
+    con = _conectar()
+    try:
+        if incluir_cartera:
+            t = tenencias_rv(con, r["mep"], r["ccl"], bruto)
+            cartera = {p["ticker"]: p["valor_usd"] for p in t["posiciones"]}
+        try:
+            pesos = riesgo_etf.parsear_pesos(plan) if plan else None
+            return exposicion_rv.exposicion(con, cartera, pesos, monto_plan_usd)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+    finally:
+        con.close()
+
+
+@app.get("/api/composicion-etf/{ticker}")
+def composicion_etf_detalle(ticker: str):
+    """Ticket ETF, Fase 4 (v2.77): composicion de un ETF (o accion) -- 10 mayores
+    posiciones con su peso, reparto por pais y por sector, % EE.UU., salud y top 3."""
+    con = _conectar()
+    try:
+        comp = exposicion_rv.leer_composicion(con, ticker.strip().upper())
+        if comp is None:
+            raise HTTPException(status_code=404, detail=f"{ticker.upper()} no tiene composición cargada")
+        return exposicion_rv.resumen_composicion(comp)
     finally:
         con.close()
 
@@ -1425,6 +1503,7 @@ def frontera_rv_endpoint(
     tope_pct: float = Query(FRONTERA_TOPE_DEFAULT * 100, ge=5, le=100),
     ventana_sem: int = Query(FRONTERA_VENTANA_DEFAULT, ge=FRONTERA_VENTANA_MIN, le=520),
     desvio_pp: float = Query(5.0, ge=0.5, le=50),
+    extra: str | None = Query(None, description="Tickers de la watchlist separados por coma; entran con peso actual 0."),
 ):
     """Epica 19, Fase 5 (2026-09-23): frontera eficiente de la RV en cartera
     -- minima varianza (guia principal), maximo Sharpe (referencia, sensible
@@ -1439,7 +1518,8 @@ def frontera_rv_endpoint(
         t = tenencias_rv(con, r["mep"], r["ccl"], bruto)
         pesos = {p["ticker"]: p["pct_rv"] / 100 for p in t["posiciones"]}
         try:
-            return analisis_frontera_rv(con, pesos, tope=tope_pct / 100, ventana_sem=ventana_sem, desvio_pp=desvio_pp)
+            return analisis_frontera_rv(con, pesos, tope=tope_pct / 100, ventana_sem=ventana_sem, desvio_pp=desvio_pp,
+                                        extra=(extra or "").split(","))
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e))
     finally:
@@ -1600,20 +1680,27 @@ def _ejecutar_indicadores(fn):
 class IndicadorCrearBody(BaseModel):
     ticker: str
     nombre: str
-    direccion: Literal["mayor_es_mejor", "menor_es_mejor"]
+    direccion: Literal["mayor_es_mejor", "menor_es_mejor", "rango"]
     umbral_verde: float
     umbral_rojo: float
     fuente: str | None = None
     frecuencia: str | None = None
+    # v2.80: limites de arriba de un rango y lectura automatica
+    umbral_verde_alto: float | None = None
+    umbral_rojo_alto: float | None = None
+    clave_auto: str | None = None
 
 
 class IndicadorEditarBody(BaseModel):
     nombre: str | None = None
     fuente: str | None = None
     frecuencia: str | None = None
-    direccion: Literal["mayor_es_mejor", "menor_es_mejor"] | None = None
+    direccion: Literal["mayor_es_mejor", "menor_es_mejor", "rango"] | None = None
     umbral_verde: float | None = None
     umbral_rojo: float | None = None
+    umbral_verde_alto: float | None = None
+    umbral_rojo_alto: float | None = None
+    clave_auto: str | None = None
     activo: bool | None = None
 
 
@@ -1636,6 +1723,8 @@ def tesis_indicadores_crear(body: IndicadorCrearBody):
             con, ticker=body.ticker, nombre=body.nombre, direccion=body.direccion,
             umbral_verde=body.umbral_verde, umbral_rojo=body.umbral_rojo,
             fuente=body.fuente, frecuencia=body.frecuencia,
+            umbral_verde_alto=body.umbral_verde_alto, umbral_rojo_alto=body.umbral_rojo_alto,
+            clave_auto=body.clave_auto,
         )
         return {"ok": True, "id": nuevo_id}
     return _ejecutar_indicadores(_crear)
@@ -1671,6 +1760,21 @@ def tesis_indicadores_cargar_lectura(indicador_id: int, body: LecturaIndicadorBo
     return _ejecutar_indicadores(_cargar)
 
 
+@app.post("/api/refrescar-indicadores-tesis")
+def refrescar_indicadores_tesis(dry_run: bool = False):
+    """Ticket ETF, Fase 6b (v2.80): carga la lectura de hoy de cada indicador
+    de tesis activo con `clave_auto` (lectura_auto_tesis.py). Job semanal de
+    n8n. Solo datos que ya estan en la base: no sale a la red (~1 s)."""
+    return _ejecutar_indicadores(lambda con: lectura_auto_tesis.refrescar(con, escribir=not dry_run))
+
+
+@app.get("/api/tesis-indicadores-claves")
+def tesis_indicadores_claves():
+    """Catalogo de claves de lectura automatica (para la pantalla)."""
+    return {"claves": [{"clave": k, "lleva_parametro": v[0], "descripcion": v[1]}
+                       for k, v in lectura_auto_tesis.CLAVES.items()]}
+
+
 @app.delete("/api/tesis-indicadores/{indicador_id}/historial/{fecha}")
 def tesis_indicadores_eliminar_lectura(indicador_id: int, fecha: str):
     def _eliminar(con):
@@ -1699,7 +1803,122 @@ def valuacion_rv_endpoint(ticker: str):
     intrinseco y estado de valor. Solo lee la base."""
     con = _conectar()
     try:
-        return valuacion_de_ticker(con, ticker)
+        salida = valuacion_de_ticker(con, ticker)
+        # Ticket ETF, Fase 3 (v2.76): un ETF no tiene Graham; trae su valuacion propia.
+        if salida.get("tipo_instrumento") == "etf" or valuacion_etf.es_etf(con, ticker.strip().upper()):
+            salida["etf"] = valuacion_etf.valuacion_etf(con, ticker)
+        return salida
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    finally:
+        con.close()
+
+
+@app.get("/api/valuacion-etf")
+def valuacion_etf_lista():
+    """Ticket ETF, Fase 3 (v2.76): P/E contra su promedio de 20 anios con semaforo
+    (<= 110 % verde, 110-130 % amarillo, > 130 % rojo = no se compra), dividendo,
+    costo anual y patrimonio de cada ETF de la watchlist y de la cartera. Solo lee."""
+    con = _conectar()
+    try:
+        return valuacion_etf.resumen_etf(con)
+    finally:
+        con.close()
+
+
+@app.get("/api/valuacion-etf/ratios")
+def valuacion_etf_ratios():
+    """v2.78 (ratios historicos de valuacion, 2026-12-10): P/E del ETF / P/E de la
+    referencia, mensual (EFA, IEMG, VIG, XLV contra el S&P 500; EFA, IEMG contra
+    ACWI): hoy, promedio y desvio de 10 y 20 anios, percentil, z y semaforo
+    (+-0,5 desvios; verde solo si 20 y 10 anios coinciden; rojo si las dos dan
+    descuento chico; si no, amarillo -- decision del usuario 10-12). Series de
+    per_etf_historia (worldperatio). Solo lee. Va antes de /{ticker}."""
+    con = _conectar()
+    try:
+        return ratios_valuacion.ratios_valuacion(con)
+    finally:
+        con.close()
+
+
+@app.get("/api/valuacion-etf/{ticker}")
+def valuacion_etf_detalle(ticker: str):
+    con = _conectar()
+    try:
+        if not valuacion_etf.es_etf(con, ticker.strip().upper()):
+            raise HTTPException(status_code=404, detail=f"{ticker.upper()} no figura como ETF")
+        return valuacion_etf.valuacion_etf(con, ticker)
+    finally:
+        con.close()
+
+
+class PromedioPerBody(BaseModel):
+    ticker: str
+    anios: Literal[5, 10, 20]
+    base: Literal["ttm", "forward"]
+    per_promedio: float
+    fuente: str
+    fecha_dato: str
+    nota: str | None = None
+
+
+class LecturaPerBody(BaseModel):
+    ticker: str
+    base: Literal["ttm", "forward"]
+    per: float
+    fuente: str
+    fecha: str
+    nota: str | None = None
+
+
+@app.post("/api/valuacion-etf/promedio")
+def valuacion_etf_cargar_promedio(body: PromedioPerBody):
+    """Carga a mano un promedio de 5/10/20 anios del P/E con fuente y fecha (una
+    fila por carga; vale la mas reciente). Devuelve la valuacion actualizada."""
+    con = _conectar()
+    try:
+        return valuacion_etf.cargar_promedio(con, body.ticker, body.anios, body.base, body.per_promedio, body.fuente,
+                                             body.fecha_dato, body.nota)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    finally:
+        con.close()
+
+
+@app.post("/api/valuacion-etf/lectura")
+def valuacion_etf_cargar_lectura(body: LecturaPerBody):
+    """Carga a mano una lectura del P/E de otra fuente (worldperatio, el emisor);
+    las de yfinance las carga el job semanal."""
+    con = _conectar()
+    try:
+        return valuacion_etf.cargar_lectura(con, body.ticker, body.base, body.per, body.fuente, body.fecha, body.nota)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    finally:
+        con.close()
+
+
+@app.delete("/api/valuacion-etf/promedio")
+def valuacion_etf_borrar_promedio(ticker: str, anios: int, base: str, fuente: str, fecha_dato: str):
+    con = _conectar()
+    try:
+        valuacion_etf.borrar(con, "promedio", {"ticker": ticker, "anios": anios, "base": base, "fuente": fuente,
+                                               "fecha_dato": fecha_dato})
+        return {"ok": True}
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    finally:
+        con.close()
+
+
+@app.delete("/api/valuacion-etf/lectura")
+def valuacion_etf_borrar_lectura(ticker: str, fecha: str, base: str, fuente: str):
+    con = _conectar()
+    try:
+        valuacion_etf.borrar(con, "lectura", {"ticker": ticker, "fecha": fecha, "base": base, "fuente": fuente})
+        return {"ok": True}
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
     finally:
@@ -1717,12 +1936,14 @@ class WatchlistCrearBody(BaseModel):
     nombre: str | None = None
     cubeta_sugerida: Literal["valor_puro", "calidad", "mayor_riesgo"] | None = None
     notas: str | None = None
+    rol: Literal["candidata", "referencia"] = "candidata"
 
 
 class WatchlistEditarBody(BaseModel):
     nombre: str | None = None
     cubeta_sugerida: Literal["valor_puro", "calidad", "mayor_riesgo"] | None = None
     notas: str | None = None
+    rol: Literal["candidata", "referencia"] | None = None
 
 
 def _ejecutar_watchlist(fn):
@@ -1746,7 +1967,7 @@ def watchlist_rv_listar():
 def watchlist_rv_agregar(body: WatchlistCrearBody):
     def _agregar(con):
         t = watchlist_rv.agregar(con, body.ticker, nombre=body.nombre, cubeta_sugerida=body.cubeta_sugerida,
-                                 notas=body.notas, tickers_cartera=_tickers_cartera(con))
+                                 notas=body.notas, tickers_cartera=_tickers_cartera(con), rol=body.rol)
         return {"ok": True, "ticker": t}
     return _ejecutar_watchlist(_agregar)
 
@@ -1812,6 +2033,130 @@ def refrescar_fundamentales_rv(ticker: str | None = None):
 
 PRECIOS_RV_SCRIPT = "cargar_precios_rv.py"
 PRECIOS_RV_TIMEOUT_UNO_SEG = 60
+PRECIOS_RV_TIMEOUT_COMPLETO_SEG = 600   # ~25 tickers con la historia completa: ~2 min el 09-12
+_series_rv_lock = threading.Lock()
+
+
+@app.post("/api/refrescar-series-rv")
+def refrescar_series_rv():
+    """v2.75 (ticket de ETF): corre cargar_precios_rv.py entero -- cierres diarios
+    ajustados desde el inicio y dividendos de los subyacentes de los CEDEARs en
+    cartera + toda la watchlist (yfinance). Job diario de n8n a las 18:30 (despues
+    del cierre de NY). Escribe solo lo que cambio; SIN backup propio: las dos
+    tablas se rearman desde la fuente con el mismo script y el backup del dia ya
+    lo dejo precios (18:05). Una corrida a la vez (409)."""
+    if not _series_rv_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Ya hay una actualización de series de RV en curso")
+    try:
+        try:
+            resultado = subprocess.run(
+                [sys.executable, PRECIOS_RV_SCRIPT, "--db", str(DB_PATH), "--estricto"],
+                cwd=DATABASE_DIR, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=PRECIOS_RV_TIMEOUT_COMPLETO_SEG,
+            )
+        except subprocess.TimeoutExpired:
+            raise HTTPException(status_code=504, detail="la actualización de series de RV no terminó a tiempo (timeout)")
+    finally:
+        _series_rv_lock.release()
+    cuerpo = {"ok": resultado.returncode == 0, "returncode": resultado.returncode,
+              "stdout": resultado.stdout[-4000:], "stderr": resultado.stderr[-2000:]}
+    if resultado.returncode != 0:
+        raise HTTPException(status_code=500, detail=cuerpo)
+    return cuerpo
+
+
+VALUACION_ETF_SCRIPT = "cargar_valuacion_etf.py"
+VALUACION_ETF_TIMEOUT_SEG = 300
+_valuacion_etf_lock = threading.Lock()
+
+
+@app.post("/api/refrescar-valuacion-etf")
+def refrescar_valuacion_etf():
+    """v2.76 (ticket de ETF, Fase 3): corre cargar_valuacion_etf.py -- P/E de 12
+    meses (y proyectado si Yahoo lo da), costo anual, patrimonio y rendimiento de
+    cada ETF de la watchlist y la cartera. Job SEMANAL de n8n. Solo agrega las
+    filas del dia; sin backup propio. Una corrida a la vez (409)."""
+    if not _valuacion_etf_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Ya hay una actualización de la valuación de ETF en curso")
+    try:
+        try:
+            resultado = subprocess.run(
+                [sys.executable, VALUACION_ETF_SCRIPT, "--db", str(DB_PATH), "--estricto"],
+                cwd=DATABASE_DIR, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=VALUACION_ETF_TIMEOUT_SEG,
+            )
+        except subprocess.TimeoutExpired:
+            raise HTTPException(status_code=504, detail="la valuación de ETF no terminó a tiempo (timeout)")
+    finally:
+        _valuacion_etf_lock.release()
+    cuerpo = {"ok": resultado.returncode == 0, "returncode": resultado.returncode,
+              "stdout": resultado.stdout[-4000:], "stderr": resultado.stderr[-2000:]}
+    if resultado.returncode != 0:
+        raise HTTPException(status_code=500, detail=cuerpo)
+    return cuerpo
+
+
+PER_HISTORIA_SCRIPT = "cargar_per_historia.py"
+PER_HISTORIA_TIMEOUT_SEG = 180
+_per_historia_lock = threading.Lock()
+
+
+@app.post("/api/refrescar-per-historia")
+def refrescar_per_historia():
+    """v2.78: corre cargar_per_historia.py -- P/E mensual historico de ACWI (VT),
+    EFA, IEMG (EEM), S&P 500 y XLV desde worldperatio. Job SEMANAL de n8n (junto
+    al de valuacion). Reemplaza la serie de cada ticker; sin backup propio. Una
+    corrida a la vez (409)."""
+    if not _per_historia_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Ya hay una actualización del P/E histórico en curso")
+    try:
+        try:
+            resultado = subprocess.run(
+                [sys.executable, PER_HISTORIA_SCRIPT, "--db", str(DB_PATH), "--estricto"],
+                cwd=DATABASE_DIR, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=PER_HISTORIA_TIMEOUT_SEG,
+            )
+        except subprocess.TimeoutExpired:
+            raise HTTPException(status_code=504, detail="el P/E histórico no terminó a tiempo (timeout)")
+    finally:
+        _per_historia_lock.release()
+    cuerpo = {"ok": resultado.returncode == 0, "returncode": resultado.returncode,
+              "stdout": resultado.stdout[-4000:], "stderr": resultado.stderr[-2000:]}
+    if resultado.returncode != 0:
+        raise HTTPException(status_code=500, detail=cuerpo)
+    return cuerpo
+
+
+COMPOSICION_ETF_SCRIPT = "cargar_composicion_etf.py"
+COMPOSICION_ETF_TIMEOUT_SEG = 600
+_composicion_etf_lock = threading.Lock()
+
+
+@app.post("/api/refrescar-composicion-etf")
+def refrescar_composicion_etf():
+    """v2.77 (ticket de ETF, Fase 4): corre cargar_composicion_etf.py -- tenencias,
+    sectores y paises de cada ETF (archivos de iShares, Vanguard y State Street;
+    si un emisor falla, el top 10 de yfinance marcado «parcial») y de las acciones
+    en cartera. Job SEMANAL de n8n. Reemplaza la foto de cada ticker; una parcial
+    no pisa una completa reciente. Sin backup propio. Una corrida a la vez (409)."""
+    if not _composicion_etf_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Ya hay una actualización de la composición de ETF en curso")
+    try:
+        try:
+            resultado = subprocess.run(
+                [sys.executable, COMPOSICION_ETF_SCRIPT, "--db", str(DB_PATH), "--estricto"],
+                cwd=DATABASE_DIR, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=COMPOSICION_ETF_TIMEOUT_SEG,
+            )
+        except subprocess.TimeoutExpired:
+            raise HTTPException(status_code=504, detail="la composición de ETF no terminó a tiempo (timeout)")
+    finally:
+        _composicion_etf_lock.release()
+    cuerpo = {"ok": resultado.returncode == 0, "returncode": resultado.returncode,
+              "stdout": resultado.stdout[-4000:], "stderr": resultado.stderr[-2000:]}
+    if resultado.returncode != 0:
+        raise HTTPException(status_code=500, detail=cuerpo)
+    return cuerpo
 
 
 def _correr_loader_rv(script: str, ticker: str, timeout_seg: int) -> dict:
@@ -2046,6 +2391,75 @@ def cedear_moneda_uno(ticker: str):
         raise HTTPException(status_code=400, detail=f"Ticker invalido: {ticker!r}")
     ctx = _datos_mercado_cedear()
     return _envolver_cedear([_evaluar_cedear(ticker, ctx)], ctx)
+
+
+LIQUIDEZ_CEDEAR_SCRIPT = "registrar_liquidez_cedear.py"
+LIQUIDEZ_CEDEAR_TIMEOUT_SEG = 180
+_liquidez_cedear_lock = threading.Lock()
+
+
+@app.post("/api/registrar-liquidez-cedear")
+def registrar_liquidez_cedear():
+    """Ticket ETF, Fase 6a (v2.79): corre registrar_liquidez_cedear.py -- foto
+    diaria de puntas, spread, volumen y prima de los CEDEARs de la watchlist y
+    la cartera. Job DIARIO de n8n en horario de rueda (p. ej. 15:30); fuera de
+    la rueda o en un feriado no registra y responde ok. Una corrida a la vez (409)."""
+    if not _liquidez_cedear_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Ya hay un registro de liquidez en curso")
+    try:
+        try:
+            resultado = subprocess.run(
+                [sys.executable, LIQUIDEZ_CEDEAR_SCRIPT, "--db", str(DB_PATH), "--estricto"],
+                cwd=DATABASE_DIR, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=LIQUIDEZ_CEDEAR_TIMEOUT_SEG,
+            )
+        except subprocess.TimeoutExpired:
+            raise HTTPException(status_code=504, detail="el registro de liquidez no terminó a tiempo (timeout)")
+    finally:
+        _liquidez_cedear_lock.release()
+    cuerpo = {"ok": resultado.returncode == 0, "returncode": resultado.returncode,
+              "stdout": resultado.stdout[-4000:], "stderr": resultado.stderr[-2000:]}
+    if resultado.returncode != 0:
+        raise HTTPException(status_code=500, detail=cuerpo)
+    return cuerpo
+
+
+@app.get("/api/costo-acceso-etf")
+def costo_acceso_etf_endpoint(monto_usd: float = Query(1000, gt=0)):
+    """Ticket ETF, Fase 6a (v2.79): costo total de acceso por CEDEAR de cada ETF
+    candidato o en cartera (costo_acceso_etf.py, seccion 7c de las fichas):
+    spread, prima, comision del broker mas barato, costo anual y brecha CCL/MEP
+    aparte (riesgo, no costo), por ruta (pesos o especie D). En rueda, puntas en
+    vivo; fuera de rueda, el promedio de 20 ruedas del registro. Solo lee."""
+    from comisiones_brokers import comisiones_brokers
+    con = _conectar()
+    try:
+        etf = [e for e in valuacion_etf.resumen_etf(con)["etf"] if e["rol"] in ("candidata", "cartera")]
+        tickers = [cedear_moneda.ticker_byma(e["ticker"]) for e in etf]
+        prom = liquidez_cedear.promedios(con, tickers)
+        comision = costo_acceso_etf.comision_rv(comisiones_brokers(con))
+        mep_db, ccl_db = obtener_precio_fx(con, "USD_MEP"), obtener_precio_fx(con, "USD_CCL")
+    finally:
+        con.close()
+    ctx, error_mercado = None, None
+    try:
+        ctx = _datos_mercado_cedear()
+    except HTTPException as e:
+        error_mercado = str(e.detail)
+    fuera = cedear_moneda.fuera_de_horario(ctx["fecha_dato"]) if ctx else True
+    mep = ctx["mep"]["venta"] if ctx else mep_db
+    ccl = (ctx["ccl"]["venta"] if ctx and ctx["ccl"] else ccl_db)
+    filas = []
+    for e, t in zip(etf, tickers):
+        ev = _evaluar_cedear(t, ctx) if ctx else None
+        fila = costo_acceso_etf.costo_acceso(t, ev, prom.get(t), comision, (e.get("fondo") or {}).get("expense_ratio_pct"),
+                                             mep, ccl, monto_usd, bool(fuera))
+        fila.update(ticker_etf=e["ticker"], rol=e["rol"])
+        filas.append(fila)
+    return {"monto_usd": monto_usd, "comision": comision, "mep": mep, "ccl": ccl,
+            "brecha_pct": None if not mep or not ccl else round((ccl / mep - 1) * 100, 4),
+            "fecha_dato": ctx["fecha_dato"] if ctx else None, "fuera_de_horario": bool(fuera),
+            "error_mercado": error_mercado, "ruedas_promedio": liquidez_cedear.RUEDAS_PROMEDIO, "etf": filas}
 
 
 @app.get("/api/cedear-caro-barato")

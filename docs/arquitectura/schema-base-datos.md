@@ -10,7 +10,7 @@ generado: automáticamente por database/generar_doc_schema.py
 > No editar a mano: los cambios se pierden la próxima vez que se genere.
 > Para actualizarlo, correr el script después de cada migración y commitear el resultado.
 
-**Resumen:** 54 tablas · 6 vistas · 35 relaciones (foreign keys).
+**Resumen:** 62 tablas · 6 vistas · 36 relaciones (foreign keys).
 
 El porqué de las decisiones de diseño está en [las decisiones de arquitectura](../decisiones/README.md).
 
@@ -25,6 +25,7 @@ erDiagram
     bonos_referencia }o--|| activos : "activo_id"
     calendario_publicaciones }o--|| indicadores_catalogo : "indicador_id"
     categorias }o--|| categorias : "categoria_padre_id"
+    composicion_etf }o--|| composicion_etf_cabecera : "ticker"
     costos_operacion }o--|| operaciones_activos : "operacion_id"
     cronograma_pagos_bonos }o--|| activos : "activo_id"
     cuentas }o--|| contenedores : "contenedor_id"
@@ -68,11 +69,15 @@ erDiagram
 - [calendario_publicaciones](#calendario_publicaciones)
 - [categorias](#categorias)
 - [cierres_mensuales](#cierres_mensuales)
+- [composicion_etf](#composicion_etf)
+- [composicion_etf_cabecera](#composicion_etf_cabecera)
 - [contenedores](#contenedores)
 - [costos_operacion](#costos_operacion)
 - [cronograma_pagos_bonos](#cronograma_pagos_bonos)
 - [cuentas](#cuentas)
+- [datos_etf_semanal](#datos_etf_semanal)
 - [dividendos_proyectados](#dividendos_proyectados)
+- [dividendos_rv](#dividendos_rv)
 - [eventos_corporativos](#eventos_corporativos)
 - [factores_riesgo](#factores_riesgo)
 - [fci_fichas](#fci_fichas)
@@ -85,6 +90,7 @@ erDiagram
 - [indicadores_catalogo](#indicadores_catalogo)
 - [klr_nivel_diario](#klr_nivel_diario)
 - [klr_testigos](#klr_testigos)
+- [liquidez_cedear](#liquidez_cedear)
 - [liquidez_usd_tasas](#liquidez_usd_tasas)
 - [macro_historico](#macro_historico)
 - [maquina_fases](#maquina_fases)
@@ -96,6 +102,9 @@ erDiagram
 - [parametros_rv](#parametros_rv)
 - [pasivos](#pasivos)
 - [patrimonio_diario](#patrimonio_diario)
+- [per_etf_historia](#per_etf_historia)
+- [per_etf_lecturas](#per_etf_lecturas)
+- [per_etf_promedios](#per_etf_promedios)
 - [precios](#precios)
 - [precios_candidatas](#precios_candidatas)
 - [precios_marcas](#precios_marcas)
@@ -256,6 +265,33 @@ erDiagram
 | `detalle_json` | TEXT |  |  |  |
 | `generado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
 
+### composicion_etf
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `ticker` | TEXT | sí |  | ✓ |
+| `tipo` | TEXT | sí |  | ✓ |
+| `clave` | TEXT | sí |  | ✓ |
+| `nombre` | TEXT |  |  |  |
+| `peso_pct` | REAL | sí |  |  |
+
+**Relaciones:**
+
+- `ticker` → `composicion_etf_cabecera.ticker`
+
+### composicion_etf_cabecera
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `ticker` | TEXT |  |  | ✓ |
+| `fecha_dato` | DATE | sí |  |  |
+| `fuente` | TEXT | sí |  |  |
+| `cobertura` | TEXT | sí |  |  |
+| `n_tenencias` | INTEGER | sí |  |  |
+| `peso_tenencias_pct` | REAL |  |  |  |
+| `nota` | TEXT |  |  |  |
+| `actualizado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
 ### contenedores
 
 | Columna | Tipo | Obligatoria | Default | Clave primaria |
@@ -323,6 +359,22 @@ erDiagram
 
 - `contenedor_id` → `contenedores.id`
 
+### datos_etf_semanal
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `ticker` | TEXT | sí |  | ✓ |
+| `fecha` | DATE | sí |  | ✓ |
+| `expense_ratio_pct` | REAL |  |  |  |
+| `patrimonio_usd` | REAL |  |  |  |
+| `yield_fuente_pct` | REAL |  |  |  |
+| `nav_usd` | REAL |  |  |  |
+| `categoria` | TEXT |  |  |  |
+| `familia` | TEXT |  |  |  |
+| `fecha_inicio` | DATE |  |  |  |
+| `fuente` | TEXT | sí |  |  |
+| `actualizado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
 ### dividendos_proyectados
 
 | Columna | Tipo | Obligatoria | Default | Clave primaria |
@@ -339,6 +391,16 @@ erDiagram
 **Relaciones:**
 
 - `activo_id` → `activos.id`
+
+### dividendos_rv
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `ticker` | TEXT | sí |  | ✓ |
+| `fecha_ex` | DATE | sí |  | ✓ |
+| `monto_usd` | REAL | sí |  |  |
+| `fuente` | TEXT | sí |  |  |
+| `actualizado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
 
 ### eventos_corporativos
 
@@ -596,6 +658,27 @@ erDiagram
 
 - `indicador_id` → `indicadores_catalogo.id`
 
+### liquidez_cedear
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `fecha` | DATE | sí |  | ✓ |
+| `ticker` | TEXT | sí |  | ✓ |
+| `segmento` | TEXT | sí |  | ✓ |
+| `especie` | TEXT | sí |  |  |
+| `hora_dato` | TEXT | sí |  |  |
+| `bid` | REAL |  |  |  |
+| `ask` | REAL |  |  |  |
+| `ultimo` | REAL |  |  |  |
+| `spread_pct` | REAL |  |  |  |
+| `volumen_nominales` | REAL |  |  |  |
+| `monto_usd` | REAL |  |  |  |
+| `prima_pct` | REAL |  |  |  |
+| `mep` | REAL | sí |  |  |
+| `ccl` | REAL |  |  |  |
+| `estado` | TEXT | sí |  |  |
+| `actualizado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
 ### liquidez_usd_tasas
 
 | Columna | Tipo | Obligatoria | Default | Clave primaria |
@@ -772,6 +855,44 @@ erDiagram
 | `origen` | TEXT | sí |  |  |
 | `creado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
 
+### per_etf_historia
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `ticker` | TEXT | sí |  | ✓ |
+| `mes` | TEXT | sí |  | ✓ |
+| `base` | TEXT | sí |  | ✓ |
+| `fuente` | TEXT | sí |  | ✓ |
+| `serie` | TEXT | sí |  |  |
+| `per` | REAL | sí |  |  |
+| `descartado` | TEXT |  |  |  |
+| `actualizado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
+### per_etf_lecturas
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `ticker` | TEXT | sí |  | ✓ |
+| `fecha` | DATE | sí |  | ✓ |
+| `base` | TEXT | sí |  | ✓ |
+| `fuente` | TEXT | sí |  | ✓ |
+| `per` | REAL | sí |  |  |
+| `nota` | TEXT |  |  |  |
+| `cargado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
+### per_etf_promedios
+
+| Columna | Tipo | Obligatoria | Default | Clave primaria |
+|---|---|---|---|---|
+| `ticker` | TEXT | sí |  | ✓ |
+| `anios` | INTEGER | sí |  | ✓ |
+| `base` | TEXT | sí |  | ✓ |
+| `fuente` | TEXT | sí |  | ✓ |
+| `fecha_dato` | DATE | sí |  | ✓ |
+| `per_promedio` | REAL | sí |  |  |
+| `nota` | TEXT |  |  |  |
+| `cargado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
+
 ### precios
 
 | Columna | Tipo | Obligatoria | Default | Clave primaria |
@@ -942,6 +1063,9 @@ erDiagram
 | `direccion` | TEXT | sí |  |  |
 | `umbral_verde` | REAL | sí |  |  |
 | `umbral_rojo` | REAL | sí |  |  |
+| `umbral_verde_alto` | REAL |  |  |  |
+| `umbral_rojo_alto` | REAL |  |  |  |
+| `clave_auto` | TEXT |  |  |  |
 | `activo` | INTEGER | sí | 1 |  |
 | `creado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
 | `actualizado_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
@@ -1047,6 +1171,7 @@ erDiagram
 | `notas` | TEXT |  |  |  |
 | `agregada_en` | TIMESTAMP | sí | CURRENT_TIMESTAMP |  |
 | `ratio_cedear` | REAL |  |  |  |
+| `rol` | TEXT | sí | 'candidata' |  |
 
 ## Vistas
 

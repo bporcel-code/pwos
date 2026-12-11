@@ -57,6 +57,11 @@ MIN_MESES_ALTA_CONFIANZA = 36    # pedido del ticket; por debajo, "confianza_baj
 UMBRAL_REDUNDANCIA = 0.85
 RESAMPLE_SEMANAL = "W-FRI"
 SEMANAS_POR_ANIO = 52
+# v2.75 (2026-12-09): `precios_candidatas` pasa a guardar la historia COMPLETA
+# (antes 5 anios). El panel semanal y el simulador de compra siguen midiendo los
+# ultimos 5 anios, que es lo que median hasta ahora; el analisis largo de ETF
+# (mensual, desde el inicio) va por su propio modulo.
+VENTANA_ANIOS = 5
 
 
 _SERIE_VACIA = pd.Series(dtype=float, index=pd.DatetimeIndex([]))  # nunca un RangeIndex por defecto:
@@ -120,7 +125,8 @@ def _retornos_semanales(precios_diarios: pd.Series, hasta=None) -> pd.Series:
     dia 09-23) y entraba en correlacion/volatilidad como si fuera una
     semana entera. `hasta` (default: hoy) fija el corte."""
     semanal = precios_diarios.resample(RESAMPLE_SEMANAL).last().dropna()
-    semanal = semanal[semanal.index <= ultimo_viernes_completo(hasta if hasta is not None else configuracion.hoy())]
+    corte = ultimo_viernes_completo(hasta if hasta is not None else configuracion.hoy())
+    semanal = semanal[(semanal.index <= corte) & (semanal.index >= corte - pd.DateOffset(years=VENTANA_ANIOS))]
     return semanal.pct_change().dropna()
 
 

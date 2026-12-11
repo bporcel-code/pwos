@@ -6,6 +6,9 @@ que se le pide a yfinance. Una candidata que ya es una posicion ABIERTA de la
 cartera se rechaza (ya esta en el screener como cartera). Una posicion cerrada
 si puede ser candidata (ej. volver a mirar KO).
 
+`rol` (v2.75): 'candidata' (se evalua para comprar) o 'referencia' (solo se
+compara: sin tesis y fuera del screener, ej. SPY, VT).
+
 Al borrar una candidata se borra tambien su fila de `fundamentales_rv` (seria una
 fila huerfana), salvo que ese ticker sea una posicion abierta.
 
@@ -17,7 +20,8 @@ import sqlite3
 from graham_rv import CUBETAS
 
 TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,14}$")
-CAMPOS_EDITABLES = ("nombre", "cubeta_sugerida", "notas")
+CAMPOS_EDITABLES = ("nombre", "cubeta_sugerida", "notas", "rol")
+ROLES = ("candidata", "referencia")
 
 
 def normalizar_ticker(ticker: str | None) -> str:
@@ -32,6 +36,11 @@ def _validar_cubeta(cubeta) -> None:
         raise ValueError(f"cubeta_sugerida inválida: {cubeta!r} (válidas: {CUBETAS})")
 
 
+def _validar_rol(rol) -> None:
+    if rol not in ROLES:
+        raise ValueError(f"rol inválido: {rol!r} (válidos: {ROLES})")
+
+
 def listar_watchlist(con) -> list[dict]:
     """`ratio_cedear` sale de `ratios_cedear` (v2.37, lista de BYMA) cruzando el
     ticker de Yahoo con `ticker_origen` (formato data912: BRK-B -> BRK.B); la
@@ -39,10 +48,10 @@ def listar_watchlist(con) -> list[dict]:
     respaldo si la tabla no existe. Una candidata local (.BA) no tiene ratio."""
     base = """
         SELECT w.ticker, w.nombre, w.cubeta_sugerida, w.notas, w.agregada_en, {ratio},
-               f.fecha_dato, f.tipo_instrumento, f.nombre
+               f.fecha_dato, f.tipo_instrumento, f.nombre, w.rol
         FROM watchlist_rv w LEFT JOIN fundamentales_rv f ON f.ticker = w.ticker
         {join}
-        ORDER BY w.agregada_en DESC, w.ticker;
+        ORDER BY w.rol, w.agregada_en DESC, w.ticker;
     """
     try:
         filas = con.execute(base.format(
@@ -52,22 +61,24 @@ def listar_watchlist(con) -> list[dict]:
         filas = con.execute(base.format(ratio="w.ratio_cedear", join="")).fetchall()
     return [
         {"ticker": t, "nombre": n or nf, "cubeta_sugerida": c, "notas": no, "agregada_en": ag, "ratio_cedear": r,
-         "fecha_dato": fd, "tiene_fundamentales": fd is not None, "tipo_instrumento": ti}
-        for t, n, c, no, ag, r, fd, ti, nf in filas
+         "fecha_dato": fd, "tiene_fundamentales": fd is not None, "tipo_instrumento": ti, "rol": rol}
+        for t, n, c, no, ag, r, fd, ti, nf, rol in filas
     ]
 
 
 def agregar(con, ticker: str, *, nombre: str | None = None, cubeta_sugerida: str | None = None,
-            notas: str | None = None, tickers_cartera: set[str] | frozenset[str] = frozenset()) -> str:
+            notas: str | None = None, tickers_cartera: set[str] | frozenset[str] = frozenset(),
+            rol: str = "candidata") -> str:
     t = normalizar_ticker(ticker)
     _validar_cubeta(cubeta_sugerida)
+    _validar_rol(rol)
     if t in tickers_cartera:
         raise ValueError(f"{t} ya es una posición abierta de tu cartera: ya aparece en el screener")
     if con.execute("SELECT 1 FROM watchlist_rv WHERE ticker = ?;", (t,)).fetchone():
         raise ValueError(f"{t} ya está en la watchlist")
     con.execute(
-        "INSERT INTO watchlist_rv (ticker, nombre, cubeta_sugerida, notas) VALUES (?, ?, ?, ?);",
-        (t, (nombre or "").strip() or None, cubeta_sugerida, (notas or "").strip() or None),
+        "INSERT INTO watchlist_rv (ticker, nombre, cubeta_sugerida, notas, rol) VALUES (?, ?, ?, ?, ?);",
+        (t, (nombre or "").strip() or None, cubeta_sugerida, (notas or "").strip() or None, rol),
     )
     con.commit()
     return t
@@ -83,6 +94,8 @@ def actualizar(con, ticker: str, campos: dict) -> None:
         raise LookupError(f"{t} no está en la watchlist")
     if "cubeta_sugerida" in campos:
         _validar_cubeta(campos["cubeta_sugerida"])
+    if "rol" in campos:
+        _validar_rol(campos["rol"])
     limpios = {k: ((v.strip() or None) if isinstance(v, str) else v) for k, v in campos.items()}
     if limpios:
         sets = ", ".join(f"{c} = ?" for c in limpios)

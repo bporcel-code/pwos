@@ -52,7 +52,8 @@ CON_RUTA = {"/api/flujo-inmueble/{alias}": {"alias": "DEPTO-CABA-2AMB"}, "/api/t
 PARAMS_REQUERIDOS = {"/api/tesis-umbrales": {"tesis_tabla": "bonos", "tesis_id": 3},  # GD35, con umbral
                      "/api/tesis-indicadores": {"ticker": "KO"},
                      "/api/bonos-ratio-historico": {"ticker_a": "AL30", "ticker_b": "GD30"},
-                     "/api/macro-historico": {"clave": "riesgo_pais"}}
+                     "/api/macro-historico": {"clave": "riesgo_pais"},
+                     "/api/mezcla-rv": {"pesos": "KO:50,MSFT:50"}}   # tickers con serie en la demo
 
 
 def _vacio(x) -> bool:

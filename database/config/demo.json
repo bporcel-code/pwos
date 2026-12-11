@@ -113,6 +113,13 @@
     "tasa_descuento": 0.06,
     "tasa_descuento_fuente": "6% -- referencia de rentabilidad bruta de alquiler residencial en USD (aprox.: bruta, sin gastos/vacancia/impuestos; promedio de mercado, no el rendimiento puntual de esta propiedad)."
   },
+  "plan_rv": {
+    "_descripcion": "Plan ficticio del bloque de acciones globales del inversor demo: pesos en % que suman 100. Lo usan las lecturas automaticas plan_pct_fuera_eeuu y plan_pct_sector de los indicadores de tesis (lectura_auto_tesis.py).",
+    "ACWI": 50,
+    "VIG": 25,
+    "EFA": 15,
+    "XLV": 10
+  },
   "metas_renta": {
     "_descripcion": "Metas de ingreso mensual del inversor ficticio de la demo (ingreso_metas.py). trayectoria: ingreso anual de base a una fecha, aporte anual y tasa; ingreso siguiente = ingreso + tasa x (aporte + ingreso) por año, hacia `meta` (alarma de ritmo de la tesis de cartera, alarmas_cartera.py).",
     "metas": [
